@@ -9,6 +9,8 @@
 #pragma once
 
 #include "Acts/Definitions/Units.hpp"
+#include "Acts/EventData/Types.hpp"
+#include "Acts/Seeding/GbtsBinning.hpp"
 #include "Acts/Seeding/GbtsLayerDescription.hpp"
 #include "Acts/Seeding/detail/GbtsFilterTypes.hpp"
 #include "Acts/Utilities/Logger.hpp"
@@ -64,6 +66,17 @@ class GbtsTrackingFilter final {
     /// - z: 1.5 mm^2
     /// - cot(theta): 0.001
     std::array<float, 2> initialVarianceLongitudinal = {1.5f, 0.001f};
+
+    /// Calibrate a path's strip space points with the path's own direction,
+    /// as the doublet stage and the seed parameter estimate do. A stored strip
+    /// space point is where the two strips cross for a direction it does not
+    /// know, which is up to about 20 mm off along the strip at low pT; fitted
+    /// as stored, it biases the path's slope, and the filter then refuses true
+    /// pixels further in.
+    bool calibrateStrips = false;
+    /// How far along a strip a calibrated crossing may land, as a multiple of
+    /// the strip half-length, as `GbtsGraphBuilder::Config`.
+    float maxStripLengthFraction = 1.1f;
   };
 
   /// @param config Configuration for seed finder
@@ -75,6 +88,25 @@ class GbtsTrackingFilter final {
                      float minPt,
                      std::unique_ptr<const Logger> logger = getDefaultLogger(
                          "GbtsTrackingFilter", Logging::Level::INFO));
+
+  /// Step the state from the node it is at to a new node and update it with
+  /// the new node. The step can go either way: inwards, as the seeder does
+  /// along an edge, or outwards, so that a path fitted inwards can be extended
+  /// outwards; the state stays in the frame of the chain's head edge. The
+  /// filter only reads the two nodes and the field and material of `link`, so
+  /// the caller chooses the order of a path's nodes.
+  /// @param nodeView View of the node positions and layers
+  /// @param newNode Node to update with
+  /// @param previousNode Node the state was last updated with: the node the
+  ///        state is at, also when that is not a neighbour of `newNode` in the
+  ///        path. The step starts at the state's own point, which is this
+  ///        node calibrated along its strip for a strip node
+  /// @param link Field and material between the two nodes
+  /// @param state State at `previousNode`
+  /// @return False if the node is rejected
+  bool update(const detail::GbtsNodeView& nodeView, SpacePointIndex newNode,
+              SpacePointIndex previousNode, const GbtsBinLink& link,
+              detail::GbtsEdgeState& state) const;
 
  private:
   // Only the seeder walks the edge graph.

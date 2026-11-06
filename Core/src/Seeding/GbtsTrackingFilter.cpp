@@ -9,6 +9,7 @@
 #include "Acts/Seeding/GbtsTrackingFilter.hpp"
 
 #include "Acts/Seeding/GbtsGeometry.hpp"
+#include "Acts/SpacePointFormation/detail/StripSpacePointCalibrationImpl.hpp"
 #include "Acts/Utilities/MathHelpers.hpp"
 
 #include <algorithm>
@@ -62,15 +63,17 @@ inline std::array<float, 6> transportCovariance(const std::array<float, 6>& cov,
 namespace Acts::Experimental::detail {
 
 void detail::GbtsEdgeState::initialize(
-    const GbtsEdge& edge, const detail::GbtsNodeView& nodeView,
+    const SpacePointIndex inner, const SpacePointIndex outer,
+    const detail::GbtsNodeView& nodeView,
     const std::array<float, 3>& initialTransverseVar,
-    const std::array<float, 2>& initialLongitudinalVar) {
+    const std::array<float, 2>& initialLongitudinalVar,
+    const bool calibrateStrips, const float stripLengthFraction) {
   score = 0;
 
   // the state starts at the outer node of the head edge; edgeFrameX points
   // along the edge, inwards
-  const detail::GbtsNodeProxy innerNode = nodeView[edge.n1];
-  const detail::GbtsNodeProxy outerNode = nodeView[edge.n2];
+  const detail::GbtsNodeProxy innerNode = nodeView[inner];
+  const detail::GbtsNodeProxy outerNode = nodeView[outer];
 
   const float dx = innerNode.x() - outerNode.x();
   const float dy = innerNode.y() - outerNode.y();
@@ -79,6 +82,8 @@ void detail::GbtsEdgeState::initialize(
   edgeFrame = {.cosAngle = dx / edgeLength, .sinAngle = dy / edgeLength};
 
   radius = outerNode.r();
+  x = outerNode.x();
+  y = outerNode.y();
   const auto [outerEdgeFrameX, outerEdgeFrameY] =
       edgeFrame.transformToEdgeFrame(outerNode.x(), outerNode.y());
   edgeFrameX = outerEdgeFrameX;
@@ -90,6 +95,48 @@ void detail::GbtsEdgeState::initialize(
   longitudinal[0] = outerNode.z();
   longitudinal[1] = (innerNode.z() - outerNode.z()) /
                     std::copysign(edgeLength, innerNode.r() - outerNode.r());
+
+  const auto* innerStrip = nodeView.strip(inner);
+  const auto* outerStrip = nodeView.strip(outer);
+  if (calibrateStrips && (innerStrip != nullptr || outerStrip != nullptr)) {
+    // as the graph builder: the chord turned by the pair's azimuth difference
+    // gives each end's tangent
+    const float cross =
+        innerNode.x() * outerNode.y() - innerNode.y() * outerNode.x();
+    const float dot =
+        innerNode.x() * outerNode.x() + innerNode.y() * outerNode.y();
+    const float turn = std::atan2(cross, dot);
+    const float ox = -dx;
+    const float oy = -dy;
+    const float dz = outerNode.z() - innerNode.z();
+    std::array<float, 3> innerPoint = {innerNode.x(), innerNode.y(),
+                                       innerNode.z()};
+    std::array<float, 3> outerPoint = {outerNode.x(), outerNode.y(),
+                                       outerNode.z()};
+    std::array<float, 3> point{};
+    if (innerStrip != nullptr && Acts::detail::calibrateOuterStripSpacePoint(
+                                     {ox + oy * turn, oy - ox * turn, dz},
+                                     *innerStrip, point, stripLengthFraction)) {
+      innerPoint = point;
+    }
+    if (outerStrip != nullptr && Acts::detail::calibrateOuterStripSpacePoint(
+                                     {ox - oy * turn, oy + ox * turn, dz},
+                                     *outerStrip, point, stripLengthFraction)) {
+      outerPoint = point;
+    }
+    // the longitudinal state from the calibrated ends; the transverse one
+    // stays with the stored ones, whose chord defines the frame
+    const float innerR = fastHypot(innerPoint[0], innerPoint[1]);
+    const float outerR = fastHypot(outerPoint[0], outerPoint[1]);
+    const float calibratedLength =
+        fastHypot(innerPoint[0] - outerPoint[0], innerPoint[1] - outerPoint[1]);
+    radius = outerR;
+    x = outerPoint[0];
+    y = outerPoint[1];
+    longitudinal[0] = outerPoint[2];
+    longitudinal[1] = (innerPoint[2] - outerPoint[2]) /
+                      std::copysign(calibratedLength, innerR - outerR);
+  }
 
   transverseCov = {initialTransverseVar[0], 0, 0,
                    initialTransverseVar[1], 0, initialTransverseVar[2]};
@@ -111,10 +158,20 @@ GbtsTrackingFilter::GbtsTrackingFilter(
 bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
                                 const GbtsEdge& edge,
                                 detail::GbtsEdgeState& state) const {
-  // scattering at the outer node, prediction to the inner node, chi2 cuts and
-  // score, Kalman update, then the q/pT and z0 cuts
-  const detail::GbtsNodeProxy innerNode = nodeView[edge.n1];
-  const detail::GbtsNodeProxy outerNode = nodeView[edge.n2];
+  return update(nodeView, edge.n1, edge.n2, m_geometry->binLink(edge.linkIndex),
+                state);
+}
+
+bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
+                                const SpacePointIndex newNode,
+                                const SpacePointIndex /*previousNode*/,
+                                const GbtsBinLink& link,
+                                detail::GbtsEdgeState& state) const {
+  // scattering at the previous node, prediction to the new node, chi2 cuts
+  // and score, Kalman update, then the q/pT and z0 cuts. The steps are signed
+  // and the frame is the head edge's, so the same update goes inwards (the
+  // new node the inner one of the pair) or outwards.
+  const detail::GbtsNodeProxy node = nodeView[newNode];
 
   // Highland scattering widens the direction in both planes
   const float cotTheta2 = state.longitudinal[1] * state.longitudinal[1];
@@ -124,7 +181,6 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
   if (state.transverseCov[5] > m_maxQOverPt * m_maxQOverPt) {
     invPt = std::max(invPt, m_maxQOverPt);
   }
-  const GbtsBinLink& link = m_geometry->binLink(edge.linkIndex);
   const float scatteringVar = scatteringTimesP2(link.radLen) * invPt * invPt;
   const float sinPhiStart = state.transverse[1];
   const float cosPhiStart2 = 1 - sinPhiStart * sinPhiStart;
@@ -133,17 +189,45 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
   state.transverseCov[3] += scatteringVar * cosPhiStart2;
   state.longitudinalCov[2] += scatteringVar * invSin2Theta;
 
-  const float nodeX = innerNode.x();
-  const float nodeY = innerNode.y();
-  const float radius = innerNode.r();
-  const auto [edgeFrameX, measuredY] =
-      state.edgeFrame.transformToEdgeFrame(nodeX, nodeY);
-  const float measuredZ = innerNode.z();
-  const float edgeFrameStep = edgeFrameX - state.edgeFrameX;
-
   // bending field of the edge's bin link, Bz - cot(theta) * Br
   const float stepField =
       link.magneticField[0] - state.longitudinal[1] * link.magneticField[1];
+
+  float nodeX = node.x();
+  float nodeY = node.y();
+  float nodeZ = node.z();
+  float radius = node.r();
+
+  // A strip node goes where the path's direction crosses its strips: the
+  // direction predicted at the node, in the frame of the head edge, and
+  // cot(theta). The calibration does not depend on the direction's sign.
+  if (m_cfg.calibrateStrips) {
+    if (const auto* strip = nodeView.strip(newNode); strip != nullptr) {
+      const float storedStep =
+          state.edgeFrame.transformToEdgeFrame(nodeX, nodeY)[0] -
+          state.edgeFrameX;
+      const float sinPhi =
+          sinPhiStart + state.transverse[2] * stepField * storedStep;
+      if (std::abs(sinPhi) < 1) {
+        const auto [directionX, directionY] = state.edgeFrame.transformToGlobal(
+            std::sqrt(1 - sinPhi * sinPhi), sinPhi);
+        std::array<float, 3> point{};
+        if (Acts::detail::calibrateOuterStripSpacePoint(
+                {directionX, directionY, -state.longitudinal[1]}, *strip, point,
+                m_cfg.maxStripLengthFraction)) {
+          nodeX = point[0];
+          nodeY = point[1];
+          nodeZ = point[2];
+          radius = fastHypot(nodeX, nodeY);
+        }
+      }
+    }
+  }
+
+  const auto [edgeFrameX, measuredY] =
+      state.edgeFrame.transformToEdgeFrame(nodeX, nodeY);
+  const float measuredZ = nodeZ;
+  const float edgeFrameStep = edgeFrameX - state.edgeFrameX;
   // k = q/pT * B
   const float stepCurvature = state.transverse[2] * stepField;
 
@@ -173,9 +257,10 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
        .dSinPhidQOverPt = dSinPhidQOverPt});
 
   // z follows the transverse arc, 2 asin(chord k / 2) / k to second order,
-  // signed with the step in r
-  const float chord =
-      fastHypot(innerNode.x() - outerNode.x(), innerNode.y() - outerNode.y());
+  // signed with the step in r. The chord starts where the state is, which a
+  // strip calibration moves off the stored node: by up to a strip length in r
+  // on an endcap disc.
+  const float chord = fastHypot(nodeX - state.x, nodeY - state.y);
   const float arc =
       chord * (1 + chord * chord * stepCurvature * stepCurvature * (1.f / 24));
   const float arcStep = std::copysign(arc, radius - state.radius);
@@ -197,10 +282,10 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
 
   // measurement errors in y (edgeFrameY) and along the layer, sigmaZ (z in the
   // barrel, r in an endcap)
-  const GbtsLayerType layerType = getLayerType(innerNode.layer());
+  const GbtsLayerType layerType = getLayerType(node.layer());
   float sigmaY = m_cfg.sigmaTransverse;
   float sigmaZ = m_cfg.sigmaLongitudinal;
-  if (const auto* strip = nodeView.strip(innerNode.index()); strip != nullptr) {
+  if (const auto* strip = nodeView.strip(node.index()); strip != nullptr) {
     // along its outer strip the node is uniform over the strip length
     constexpr float invSqrt3 = std::numbers::inv_sqrt3_v<float>;
     const std::array<float, 3>& halfStrip = strip->outerHalfVector;
@@ -293,6 +378,8 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
       predictedLongitudinalCov[2] - gainZ[1] * predictedLongitudinalCov[1]};
   state.edgeFrameX = edgeFrameX;
   state.radius = radius;
+  state.x = nodeX;
+  state.y = nodeY;
   return true;
 }
 

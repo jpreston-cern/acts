@@ -45,13 +45,40 @@ struct GbtsEdgeState final {
  public:
   GbtsEdgeState() = default;
 
+  /// Initialize from a pair of nodes, at the outer one, looking inwards. The
+  /// fit only reads the two nodes, so any graph's edge can start one.
+  /// @param inner Inner node of the head edge
+  /// @param outer Outer node of the head edge
+  /// @param nodeView View of the node positions and layers
+  /// @param initialTransverseVar Variance of (y' (edgeFrameY), sin(phi), q/pT)
+  /// @param initialLongitudinalVar Variance of (z, cot(theta))
+  /// @param calibrateStrips Start from the pair's strip ends calibrated with
+  ///        the pair's own direction
+  /// @param stripLengthFraction How far along a strip a calibrated crossing
+  ///        may land, as a multiple of the strip half-length
+  void initialize(SpacePointIndex inner, SpacePointIndex outer,
+                  const GbtsNodeView& nodeView,
+                  const std::array<float, 3>& initialTransverseVar,
+                  const std::array<float, 2>& initialLongitudinalVar,
+                  bool calibrateStrips = false,
+                  float stripLengthFraction = 1.1f);
+
   /// @param edge Head edge of the chain
   /// @param nodeView View of the node positions and layers
   /// @param initialTransverseVar Variance of (y' (edgeFrameY), sin(phi), q/pT)
   /// @param initialLongitudinalVar Variance of (z, cot(theta))
+  /// @param calibrateStrips Start from the edge's strip ends calibrated with
+  ///        the edge's own direction
+  /// @param stripLengthFraction How far along a strip a calibrated crossing
+  ///        may land, as a multiple of the strip half-length
   void initialize(const GbtsEdge& edge, const GbtsNodeView& nodeView,
                   const std::array<float, 3>& initialTransverseVar,
-                  const std::array<float, 2>& initialLongitudinalVar);
+                  const std::array<float, 2>& initialLongitudinalVar,
+                  bool calibrateStrips = false,
+                  float stripLengthFraction = 1.1f) {
+    initialize(edge.n1, edge.n2, nodeView, initialTransverseVar,
+               initialLongitudinalVar, calibrateStrips, stripLengthFraction);
+  }
 
   /// Score of the chain so far
   float score{};
@@ -68,6 +95,11 @@ struct GbtsEdgeState final {
   float edgeFrameX{};
   /// Radius of the state
   float radius{};
+  /// Global x of the point the state is at: its node, calibrated along the
+  /// strip for a strip node, where the next step's transverse arc starts
+  float x{};
+  /// Global y of the point the state is at, see `x`
+  float y{};
   /// Frame of the head edge
   GbtsEdgeFrame edgeFrame{};
 };

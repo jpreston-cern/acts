@@ -22,6 +22,7 @@
 #include "Acts/Seeding/GbtsSeedFit.hpp"
 #include "Acts/Seeding/GbtsTrackingFilter.hpp"
 #include "Acts/Seeding/GraphBasedTrackSeeder.hpp"
+#include "Acts/SpacePointFormation/detail/StripSpacePointCalibrationImpl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -340,7 +341,8 @@ constexpr float kModuleGap = 2.f;
 constexpr float kStripHalfLength = 24.f;
 
 /// The same hits, with every strip layer of the detector displaced along its
-/// strip by `walk` and carrying the stereo pair it was formed from.
+/// strip by `walk` and carrying the stereo pair it was formed from: along z on
+/// a barrel layer, along r on an endcap disc.
 ///
 /// @param detector the toy detector
 /// @param tracks the tracks crossing it
@@ -378,12 +380,15 @@ SpacePointContainer makeStripSpacePoints(const ToyDetector& detector,
       const std::array<float, 3> point{r * cosPhi, r * sinPhi, z};
       const bool strip =
           detector.layers[layer].technology == GbtsLayerTechnology::Strip;
+      const bool disc = detector.layers[layer].type == GbtsLayerType::Endcap;
+      const float walkR = strip && disc ? walk : 0.f;
+      const float walkZ = strip && !disc ? walk : 0.f;
 
       auto sp = container.createSpacePoint();
-      sp.x() = point[0];
-      sp.y() = point[1];
-      sp.z() = strip ? z + walk : z;
-      sp.r() = r;
+      sp.x() = (r + walkR) * cosPhi;
+      sp.y() = (r + walkR) * sinPhi;
+      sp.z() = z + walkZ;
+      sp.r() = r + walkR;
       sp.phi() = tracks[track].phi;
       sp.copiedFromIndex() = sp.index();
       // the dense layer index, not the GBTS layer id
@@ -395,16 +400,25 @@ SpacePointContainer makeStripSpacePoints(const ToyDetector& detector,
         continue;
       }
 
-      // strips along z, the two sensors half the gap either side of the
-      // crossing and each rotated half the stereo angle about the normal
+      // strips along z on a barrel layer and along r on a disc, the two
+      // sensors half the gap either side of the crossing along the normal and
+      // each rotated half the stereo angle about it
+      const std::array<float, 3> along =
+          disc ? std::array<float, 3>{cosPhi, sinPhi, 0.f}
+               : std::array<float, 3>{0.f, 0.f, 1.f};
       const std::array<float, 3> across{sinPhi, -cosPhi, 0.f};
+      // the track's step from one sensor to the other
+      const float gapStep =
+          disc ? kModuleGap / std::abs(tracks[track].tau) : kModuleGap;
       const float half = 0.5f * kStereoAngle;
       OuterStripSpacePointCalibrationDetails details{};
       for (std::size_t side = 0; side < 2; ++side) {
         const float sign = side == 0 ? -1.f : 1.f;
-        const std::array<float, 3> axis{sign * std::sin(half) * across[0],
-                                        sign * std::sin(half) * across[1],
-                                        std::cos(half)};
+        std::array<float, 3> axis{};
+        for (std::size_t i = 0; i < 3; ++i) {
+          axis[i] =
+              std::cos(half) * along[i] + sign * std::sin(half) * across[i];
+        }
         std::array<float, 3>& halfVector =
             side == 0 ? details.innerHalfVector : details.outerHalfVector;
         for (std::size_t i = 0; i < 3; ++i) {
@@ -413,9 +427,8 @@ SpacePointContainer makeStripSpacePoints(const ToyDetector& detector,
         if (side == 1) {
           for (std::size_t i = 0; i < 3; ++i) {
             // the crossing sits at the centre of its strip
-            details.outerCenter[i] =
-                point[i] + 0.5f * kModuleGap * direction[i];
-            details.innerToOuterSeparation[i] = kModuleGap * direction[i];
+            details.outerCenter[i] = point[i] + 0.5f * gapStep * direction[i];
+            details.innerToOuterSeparation[i] = gapStep * direction[i];
           }
         }
       }
@@ -492,6 +505,103 @@ SeedContainer runSeeding(const ToyDetector& detector,
   setup.seeder.createSeeds(spacePoints, setup.roi, setup.graphBuilder,
                            setup.filter, setup.options, seeds);
 
+  return seeds;
+}
+
+/// Three pixel and four strip barrel layers, so that a seed can be made of
+/// strips alone.
+ToyDetector pixelStripDetector() {
+  ToyDetector detector{{barrelLayer(80000, 40.f), barrelLayer(81000, 80.f),
+                        barrelLayer(82000, 120.f), barrelLayer(83000, 200.f),
+                        barrelLayer(84000, 260.f), barrelLayer(85000, 320.f),
+                        barrelLayer(86000, 380.f)},
+                       {{81000, 80000},
+                        {82000, 81000},
+                        {83000, 82000},
+                        {84000, 83000},
+                        {85000, 84000},
+                        {86000, 85000}},
+                       450.f};
+  for (std::size_t layer = 3; layer < detector.layers.size(); ++layer) {
+    detector.layers[layer].technology = GbtsLayerTechnology::Strip;
+  }
+  return detector;
+}
+
+/// Three pixel barrel layers and four strip discs of the positive endcap, the
+/// discs wide enough for every track with tau in [1, 1.2] to cross all four.
+ToyDetector pixelStripEndcapDetector() {
+  ToyDetector detector{{barrelLayer(80000, 40.f), barrelLayer(81000, 80.f),
+                        barrelLayer(82000, 120.f)},
+                       {{81000, 80000}, {82000, 81000}},
+                       450.f};
+  Experimental::GbtsExperimentLayerId previousId = 82000;
+  Experimental::GbtsExperimentLayerId id = 90000;
+  for (const float z : {200.f, 260.f, 320.f, 380.f}) {
+    LayerSpec layer = discLayer(id, z);
+    layer.technology = GbtsLayerTechnology::Strip;
+    layer.maxBound = 400.f;
+    detector.layers.push_back(layer);
+    detector.links.emplace_back(id, previousId);
+    previousId = id;
+    id += 1000;
+  }
+  return detector;
+}
+
+/// The tracking filter options of a pixel and strip graph.
+struct StripFilterOptions {
+  /// The filter calibrates the strips; off, it fits them as stored
+  bool calibrateStrips = true;
+};
+
+/// The tracking filter configuration of a pixel and strip graph.
+Experimental::GbtsTrackingFilter::Config pixelStripFilterConfig(
+    const StripFilterOptions& options) {
+  Experimental::GbtsTrackingFilter::Config filterConfig;
+  filterConfig.calibrateStrips = options.calibrateStrips;
+  return filterConfig;
+}
+
+/// A seeder for a graph of pixels and strips, the doublets' strip ends always
+/// resolved.
+SeederSetup makePixelStripSeeder(const ToyDetector& detector,
+                                 const StripFilterOptions& options) {
+  auto geometry = makeGeometry(detector);
+
+  Experimental::GraphBasedTrackSeeder::Config config;
+  config.useClusterWidthCuts = false;
+
+  Experimental::GbtsGraphBuilder::Config graphConfig;
+  graphConfig.minPt = 1_GeV;
+  graphConfig.maxOuterRadius = detector.maxOuterRadius;
+  graphConfig.calibrateStrips = true;
+
+  const Experimental::GbtsTrackingFilter::Config filterConfig =
+      pixelStripFilterConfig(options);
+
+  return SeederSetup{
+      .seeder = Experimental::GraphBasedTrackSeeder(
+          Experimental::GraphBasedTrackSeeder::DerivedConfig(config), geometry,
+          getDummyLogger().clone()),
+      .graphBuilder = Experimental::GbtsGraphBuilder(graphConfig, geometry,
+                                                     getDummyLogger().clone()),
+      .filter = Experimental::GbtsTrackingFilter(
+          filterConfig, geometry, graphConfig.minPt, getDummyLogger().clone()),
+      .roi = Experimental::GbtsRoiDescriptor(-4.5, 4.5, -kBarrelHalfZ,
+                                             kBarrelHalfZ),
+      .options = Experimental::GraphBasedTrackSeeder::Options{.bFieldInZ = 2_T},
+  };
+}
+
+SeedContainer runPixelStripSeeding(const ToyDetector& detector,
+                                   const SpacePointContainer& spacePoints,
+                                   const StripFilterOptions& options = {}) {
+  const SeederSetup setup = makePixelStripSeeder(detector, options);
+  SeedContainer seeds;
+  seeds.assignSpacePointContainer(spacePoints);
+  setup.seeder.createSeeds(spacePoints, setup.roi, setup.graphBuilder,
+                           setup.filter, setup.options, seeds);
   return seeds;
 }
 
@@ -1212,6 +1322,184 @@ BOOST_AUTO_TEST_CASE(StripLayersNeedTheirPairResolved) {
   // unresolved, the walk loses every seed; resolved, it loses none
   BOOST_CHECK_EQUAL(seed(kWalk, false), 0u);
   BOOST_CHECK_EQUAL(seed(kWalk, true), tracks.size());
+}
+
+// A stored strip space point is off along its strips by the walk. The doublets
+// resolve it either way, but fitted as stored the filter refuses the path once
+// the walk is a few mm. Calibrated with the path's own direction it keeps every
+// hit at no cost in chi2, and the seeds and their quality stay the same however
+// far the strips walk.
+BOOST_AUTO_TEST_CASE(FilterCalibratesWalkedStrips) {
+  const ToyDetector detector = pixelStripDetector();
+  // |tau| below 150/380 keeps every hit inside the barrel z bounds
+  const std::vector<Track> tracks = makeTracks(
+      12, -std::numbers::pi_v<float>, std::numbers::pi_v<float>, -0.38f, 0.38f);
+
+  const SpacePointContainer unwalked =
+      makeStripSpacePoints(detector, tracks, 0.f);
+  const SeedContainer reference = runPixelStripSeeding(detector, unwalked);
+  checkOneSeedPerTrack(reference, unwalked, tracks);
+
+  // the same hits in the same order, so the same space point indices
+  for (const float walk : {3.f, 8.f, 20.f}) {
+    const SpacePointContainer spacePoints =
+        makeStripSpacePoints(detector, tracks, walk);
+    const SeedContainer seeds = runPixelStripSeeding(detector, spacePoints);
+    BOOST_TEST_CONTEXT("walk " << walk) {
+      checkOneSeedPerTrack(seeds, spacePoints, tracks);
+      BOOST_CHECK_EQUAL(formatSeeds(seeds), formatSeeds(reference));
+    }
+  }
+
+  const SpacePointContainer walked =
+      makeStripSpacePoints(detector, tracks, 8.f);
+  BOOST_CHECK_EQUAL(
+      runPixelStripSeeding(detector, walked, {.calibrateStrips = false}).size(),
+      0u);
+}
+
+// On an endcap disc the strip walk moves a stored point in r: the filter's step
+// from a calibrated strip node starts where the calibration put it, not at the
+// stored point, or z is predicted off by tau times the walk.
+BOOST_AUTO_TEST_CASE(FilterCalibratesWalkedEndcapStrips) {
+  const ToyDetector detector = pixelStripEndcapDetector();
+  const std::vector<Track> tracks = makeTracks(
+      12, -std::numbers::pi_v<float>, std::numbers::pi_v<float>, 1.f, 1.2f);
+
+  const SpacePointContainer unwalked =
+      makeStripSpacePoints(detector, tracks, 0.f);
+  const SeedContainer reference = runPixelStripSeeding(detector, unwalked);
+  checkOneSeedPerTrack(reference, unwalked, tracks);
+
+  // the same hits in the same order, so the same space point indices
+  for (const float walk : {3.f, 8.f, 20.f}) {
+    const SpacePointContainer spacePoints =
+        makeStripSpacePoints(detector, tracks, walk);
+    const SeedContainer seeds = runPixelStripSeeding(detector, spacePoints);
+    BOOST_TEST_CONTEXT("walk " << walk) {
+      checkOneSeedPerTrack(seeds, spacePoints, tracks);
+      BOOST_CHECK_EQUAL(formatSeeds(seeds), formatSeeds(reference));
+    }
+  }
+}
+
+// The filter steps a path's state outwards as well as inwards: a path fitted
+// inwards over its pixels and then extended outwards over its strips, with the
+// steps taken from the node the state is at, takes every hit that a fit
+// inwards over all of them takes, at the same score and direction, and refuses
+// a strip of another track.
+BOOST_AUTO_TEST_CASE(FilterStepsOutwardsAfterAnInwardFit) {
+  using Experimental::GbtsEdge;
+  using State = Experimental::detail::GbtsEdgeState;
+
+  const ToyDetector detector = pixelStripDetector();
+  // the second track only for a strip hit that is not the first one's
+  const std::vector<Track> tracks = {{.phi = 0.5f, .tau = 0.3f},
+                                     {.phi = 0.55f, .tau = 0.3f}};
+  const SpacePointContainer spacePoints =
+      makeStripSpacePoints(detector, tracks, 3.f);
+  const SeederSetup setup = makePixelStripSeeder(detector, {});
+  const Experimental::GbtsTrackingFilter& filter = setup.filter;
+  const Experimental::GbtsTrackingFilter::Config filterConfig =
+      pixelStripFilterConfig({});
+
+  // one node per space point, the strip ones with their stereo pair
+  const auto layerColumn =
+      spacePoints.column<Experimental::GbtsLayerIndex>("gbtsLayerIndex");
+  std::vector<Experimental::detail::GbtsNodePosition> positions;
+  std::vector<Experimental::GbtsLayerIndex> layers;
+  std::vector<OuterStripSpacePointCalibrationDetailsDerived> strips;
+  std::vector<std::uint32_t> stripIndex;
+  for (const auto& sp : spacePoints) {
+    positions.push_back({.x = sp.x(), .y = sp.y(), .z = sp.z(), .r = sp.r()});
+    const Experimental::GbtsLayerIndex layer = sp.extra(layerColumn);
+    layers.push_back(layer);
+    if (detector.layers.at(layer).technology == GbtsLayerTechnology::Strip) {
+      stripIndex.push_back(static_cast<std::uint32_t>(strips.size()));
+      strips.push_back(
+          Acts::detail::deriveOuterStripSpacePointCalibrationDetails(
+              sp.outerStripCalibrationDetails()));
+    } else {
+      stripIndex.push_back(Experimental::detail::kNoStrip);
+    }
+  }
+  const Experimental::detail::GbtsNodeView nodeView{.positions = positions,
+                                                    .layers = layers,
+                                                    .strips = strips,
+                                                    .stripIndex = stripIndex};
+
+  // the nodes of each track, innermost first
+  const auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
+  std::vector<std::vector<SpacePointIndex>> nodes(tracks.size());
+  for (const auto& sp : spacePoints) {
+    nodes.at(sp.extra(trackColumn)).push_back(sp.index());
+  }
+  for (std::vector<SpacePointIndex>& own : nodes) {
+    std::ranges::sort(own, {}, [&](const SpacePointIndex node) {
+      return nodeView[node].r();
+    });
+    BOOST_REQUIRE_EQUAL(own.size(), detector.layers.size());
+  }
+  const std::vector<SpacePointIndex>& hits = nodes[0];
+  const std::size_t last = hits.size() - 1;
+  // the first three layers are the pixels
+  constexpr std::size_t kOuterPixel = 2;
+
+  const auto edge = [](const SpacePointIndex inner,
+                       const SpacePointIndex outer) {
+    return GbtsEdge(inner, outer, 0.f, false, 3, 1.f, 0.f, 0.f);
+  };
+  // the field and material of the toy links, which the edges above point to
+  const Experimental::GbtsBinLink link{.magneticField = {2_T, 0.f},
+                                       .radLen = 0.025f};
+
+  // inwards over every hit
+  State inward;
+  inward.initialize(edge(hits[last - 1], hits[last]), nodeView,
+                    filterConfig.initialVarianceTransverse,
+                    filterConfig.initialVarianceLongitudinal,
+                    filterConfig.calibrateStrips,
+                    filterConfig.maxStripLengthFraction);
+  BOOST_REQUIRE(
+      filter.update(nodeView, hits[last - 1], hits[last], link, inward));
+  for (std::size_t k = last - 1; k-- > 0;) {
+    BOOST_REQUIRE(filter.update(nodeView, hits[k], hits[k + 1], link, inward));
+  }
+
+  // inwards over the pixels, then outwards over the strips, started from the
+  // nodes alone
+  State outward;
+  outward.initialize(hits[kOuterPixel - 1], hits[kOuterPixel], nodeView,
+                     filterConfig.initialVarianceTransverse,
+                     filterConfig.initialVarianceLongitudinal,
+                     filterConfig.calibrateStrips,
+                     filterConfig.maxStripLengthFraction);
+  BOOST_REQUIRE(filter.update(nodeView, hits[kOuterPixel - 1],
+                              hits[kOuterPixel], link, outward));
+  for (std::size_t k = kOuterPixel - 1; k-- > 0;) {
+    BOOST_REQUIRE(filter.update(nodeView, hits[k], hits[k + 1], link, outward));
+  }
+  const State pixelsOnly = outward;
+  // the state is at the innermost pixel: the first strip is reached from there
+  BOOST_REQUIRE(
+      filter.update(nodeView, hits[kOuterPixel + 1], hits[0], link, outward));
+  for (std::size_t k = kOuterPixel + 1; k < last; ++k) {
+    BOOST_REQUIRE(filter.update(nodeView, hits[k + 1], hits[k], link, outward));
+  }
+
+  // every hit but the starting one added at close to the full score
+  const float full = static_cast<float>(last) * filterConfig.addHit;
+  BOOST_CHECK_CLOSE(inward.score, full, 3.);
+  BOOST_CHECK_CLOSE(outward.score, full, 3.);
+  BOOST_CHECK_CLOSE(outward.score, inward.score, 3.);
+  // a straight track: cot(theta) is tau and q/pT vanishes
+  BOOST_CHECK_CLOSE(outward.longitudinal[1], tracks[0].tau, 1.);
+  BOOST_CHECK_SMALL(outward.transverse[2], static_cast<float>(1e-3 / 1_GeV));
+
+  // a strip of the other track, a few mm round, is refused
+  State wrong = pixelsOnly;
+  BOOST_CHECK(!filter.update(nodeView, nodes[1][kOuterPixel + 1], hits[0], link,
+                             wrong));
 }
 
 BOOST_AUTO_TEST_CASE(AdaptiveTauRatioCuts) {
