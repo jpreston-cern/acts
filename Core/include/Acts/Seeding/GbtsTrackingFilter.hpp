@@ -98,6 +98,12 @@ class GbtsTrackingFilter final {
                      std::unique_ptr<const Logger> logger = getDefaultLogger(
                          "GbtsTrackingFilter", Logging::Level::INFO));
 
+  /// @return The configuration
+  const Config& config() const { return m_cfg; }
+
+  /// @return Largest |q/pT| kept, from `minPt` and `Config::minPtFraction`
+  float maxQOverPt() const { return m_maxQOverPt; }
+
   /// Step the state from the node it is at to a new node and update it with
   /// the new node. The step can go either way: inwards, as the seeder does
   /// along an edge, or outwards, so that a path fitted inwards can be extended

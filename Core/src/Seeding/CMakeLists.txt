@@ -28,4 +28,8 @@ target_sources(
         GbtsBinConnectionTool.cpp
         GbtsLayerDescriptions.cpp
         HoughAccumulatorSection.cpp
+        GbtsGridTripletSearch.cpp
+        TripletGbtsGraphBuilder.cpp
+        TripletGbtsNodes.cpp
+        TripletGbtsSeedSelector.cpp
 )

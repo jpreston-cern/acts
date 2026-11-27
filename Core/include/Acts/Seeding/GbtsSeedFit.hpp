@@ -23,6 +23,9 @@ struct GbtsSeedFit final {
   double cotTheta{0};
   /// Charge over transverse momentum.
   double qOverPt{0};
+  /// Score of the tracking filter along the seed's path; the seed quality is
+  /// minus this over the number of space points.
+  double pathScore{0};
 };
 
 /// Free track parameters from the fit of the GBTS tracking filter.
