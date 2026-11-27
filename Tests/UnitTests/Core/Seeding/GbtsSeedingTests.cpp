@@ -898,8 +898,9 @@ BOOST_AUTO_TEST_CASE(EdgesKeepEveryInnerNeighbour) {
   }
   storage.finalize();
 
-  const Experimental::GbtsGraph graph = setup.graphBuilder.buildTheGraph(
-      setup.roi, storage, setup.options.bFieldInZ);
+  const Experimental::detail::GbtsGraph<Experimental::detail::GbtsEdge> graph =
+      setup.graphBuilder.buildTheGraph(setup.roi, storage,
+                                       setup.options.bFieldInZ);
 
   const auto nEdges = static_cast<std::uint32_t>(graph.edgeStorage.size());
   BOOST_REQUIRE_EQUAL(graph.neighbourOffsets.size(), nEdges + 1);
@@ -957,8 +958,9 @@ BOOST_AUTO_TEST_CASE(GraphPrunesEdgesBelowTheirBinLevel) {
                    spacePoints.column<float>("clusterWidth"),
                    spacePoints.column<float>("localPositionY"));
     storage.finalize();
-    const Experimental::GbtsGraph graph = setup.graphBuilder.buildTheGraph(
-        setup.roi, storage, setup.options.bFieldInZ, minLevel);
+    const Experimental::detail::GbtsGraph<Experimental::detail::GbtsEdge>
+        graph = setup.graphBuilder.buildTheGraph(
+            setup.roi, storage, setup.options.bFieldInZ, minLevel);
 
     // the inner neighbours of an edge are created after it
     const auto nEdges = static_cast<std::uint32_t>(graph.edgeStorage.size());
@@ -1186,8 +1188,9 @@ BOOST_AUTO_TEST_CASE(DropDeadEndsKeepsTheSeeds) {
                      sp.extra(layerColumn));
     }
     storage.finalize();
-    const Experimental::GbtsGraph graph =
-        graphBuilder.buildTheGraph(setup.roi, storage, setup.options.bFieldInZ);
+    const Experimental::detail::GbtsGraph<Experimental::detail::GbtsEdge>
+        graph = graphBuilder.buildTheGraph(setup.roi, storage,
+                                           setup.options.bFieldInZ);
 
     SeedContainer seeds;
     seeds.assignSpacePointContainer(spacePoints);

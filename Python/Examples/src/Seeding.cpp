@@ -76,8 +76,8 @@ void addSeeding(py::module& mex) {
     using Config = Acts::Experimental::GraphBasedTrackSeeder::Config;
     auto c =
         py::class_<Config>(mex, "GraphBasedSeedingConfig").def(py::init<>());
-    ACTS_PYTHON_STRUCT(c, nMaxPhiSlice, minSeedLevel, addTriplets,
-                       maxAbsEtaAddTriplets, maxSeedSplitEta,
+    ACTS_PYTHON_STRUCT(c, nMaxPhiSlice, maxChainLength, minSeedLevel,
+                       addTriplets, maxAbsEtaAddTriplets, maxSeedSplitEta,
                        postFitCurvatureFactor, mixedMinStrips, mixedFewPixels);
     patchKwargsConstructor(c);
   }
@@ -99,9 +99,9 @@ void addSeeding(py::module& mex) {
         py::class_<Config>(mex, "GbtsGraphBuilderConfig").def(py::init<>());
     ACTS_PYTHON_STRUCT(c, minPt, maxEdgesPerSP, dropDeadEnds, minDeltaRadius,
                        doubletFilterRZ, matchBeforeCreate, validateTriplets,
-                       calibrateStrips, maxOuterRadius,
-                       z0HistogramMaxDepth, pruneShortChains,
-                       useSumRatioCut, sumRatioCutMax);
+                       calibrateStrips, maxOuterRadius, z0HistogramMaxDepth,
+                       pruneShortChains, d0Max, cutDPhiMax, cutDCurvMax,
+                       tauRatioCut, useSumRatioCut, sumRatioCutMax);
     patchKwargsConstructor(c);
   }
 

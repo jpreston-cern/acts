@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -30,6 +31,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ActsExamples {
@@ -219,9 +221,10 @@ ProcessCode GraphBasedSeedingAlgorithm::execute(
   // create the seeds
 
   std::vector<std::optional<Acts::Experimental::GbtsSeedFit>> fits;
-  m_finder->createSeeds(
-      nodeStorage, m_internalRoi.value(), *m_gbtsGraphBuilder, *m_filter,
-      options, seeds, m_outputFreeParameters.isInitialized() ? &fits : nullptr);
+  auto *outputFits = m_outputFreeParameters.isInitialized() ? &fits : nullptr;
+
+  m_finder->createSeeds(nodeStorage, m_internalRoi.value(), *m_gbtsGraphBuilder,
+                        *m_filter, options, seeds, outputFits);
 
   // free track parameters from the fit of the tracking filter
   if (m_outputFreeParameters.isInitialized()) {
