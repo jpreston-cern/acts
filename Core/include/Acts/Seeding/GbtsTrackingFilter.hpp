@@ -77,6 +77,15 @@ class GbtsTrackingFilter final {
     /// How far along a strip a calibrated crossing may land, as a multiple of
     /// the strip half-length, as `GbtsGraphBuilder::Config`.
     float maxStripLengthFraction = 1.1f;
+    /// With `calibrateStrips`, the uncertainty of a calibrated strip node
+    /// along its strip, in z on a barrel layer and r on an endcap disc, is the
+    /// one of the stereo crossing instead of uniform over the strip: the two
+    /// strips' resolution across them (`sigmaTransverseStrip`) over the stereo
+    /// angle, and the crossing's shift with the uncertainty of the predicted
+    /// direction it was calibrated with, never more than the uniform one. A
+    /// node the calibration cannot place keeps the uniform one, and so does
+    /// the node's uncertainty in edgeFrameY.
+    bool useStereoStripError = false;
   };
 
   /// @param config Configuration for seed finder

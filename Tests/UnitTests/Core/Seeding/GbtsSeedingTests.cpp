@@ -553,6 +553,9 @@ ToyDetector pixelStripEndcapDetector() {
 struct StripFilterOptions {
   /// The filter calibrates the strips; off, it fits them as stored
   bool calibrateStrips = true;
+  /// A calibrated strip node's uncertainty along its strip from the stereo
+  /// crossing; off, uniform over the strip
+  bool useStereoStripError = false;
 };
 
 /// The tracking filter configuration of a pixel and strip graph.
@@ -560,6 +563,7 @@ Experimental::GbtsTrackingFilter::Config pixelStripFilterConfig(
     const StripFilterOptions& options) {
   Experimental::GbtsTrackingFilter::Config filterConfig;
   filterConfig.calibrateStrips = options.calibrateStrips;
+  filterConfig.useStereoStripError = options.useStereoStripError;
   return filterConfig;
 }
 
@@ -1500,6 +1504,117 @@ BOOST_AUTO_TEST_CASE(FilterStepsOutwardsAfterAnInwardFit) {
   State wrong = pixelsOnly;
   BOOST_CHECK(!filter.update(nodeView, nodes[1][kOuterPixel + 1], hits[0], link,
                              wrong));
+}
+
+// Uniform over a 48 mm strip, a strip node's z is known to 14 mm, so a path's
+// pixels take a strip of a track 12 mm away in z as readily as their own. From
+// the stereo crossing it is known to 3.6 mm at the first strip, most of it from
+// the direction the pixels predict there, and 1.7 mm further out: the path
+// still takes its own strips at the full score, seeded or stepped onto one by
+// one, and refuses the other track's.
+BOOST_AUTO_TEST_CASE(FilterStereoStripErrorRefusesAStripOffInZ) {
+  using State = Experimental::detail::GbtsEdgeState;
+
+  const ToyDetector detector = pixelStripDetector();
+  // the second track 12 mm off the first in z at the first strip layer
+  const std::vector<Track> tracks = {{.phi = 0.5f, .tau = 0.3f},
+                                     {.phi = 0.5f, .tau = 0.36f}};
+  const SpacePointContainer spacePoints =
+      makeStripSpacePoints(detector, tracks, 3.f);
+
+  // one node per space point, the strip ones with their stereo pair
+  const auto layerColumn =
+      spacePoints.column<Experimental::GbtsLayerIndex>("gbtsLayerIndex");
+  std::vector<Experimental::detail::GbtsNodePosition> positions;
+  std::vector<Experimental::GbtsLayerIndex> layers;
+  std::vector<OuterStripSpacePointCalibrationDetailsDerived> strips;
+  std::vector<std::uint32_t> stripIndex;
+  for (const auto& sp : spacePoints) {
+    positions.push_back({.x = sp.x(), .y = sp.y(), .z = sp.z(), .r = sp.r()});
+    const Experimental::GbtsLayerIndex layer = sp.extra(layerColumn);
+    layers.push_back(layer);
+    if (detector.layers.at(layer).technology == GbtsLayerTechnology::Strip) {
+      stripIndex.push_back(static_cast<std::uint32_t>(strips.size()));
+      strips.push_back(
+          Acts::detail::deriveOuterStripSpacePointCalibrationDetails(
+              sp.outerStripCalibrationDetails()));
+    } else {
+      stripIndex.push_back(Experimental::detail::kNoStrip);
+    }
+  }
+  const Experimental::detail::GbtsNodeView nodeView{.positions = positions,
+                                                    .layers = layers,
+                                                    .strips = strips,
+                                                    .stripIndex = stripIndex};
+
+  // the nodes of each track, innermost first
+  const auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
+  std::vector<std::vector<SpacePointIndex>> nodes(tracks.size());
+  for (const auto& sp : spacePoints) {
+    nodes.at(sp.extra(trackColumn)).push_back(sp.index());
+  }
+  for (std::vector<SpacePointIndex>& own : nodes) {
+    std::ranges::sort(own, {}, [&](const SpacePointIndex node) {
+      return nodeView[node].r();
+    });
+    BOOST_REQUIRE_EQUAL(own.size(), detector.layers.size());
+  }
+  const std::vector<SpacePointIndex>& hits = nodes[0];
+  const std::size_t last = hits.size() - 1;
+  // the first three layers are the pixels
+  constexpr std::size_t kOuterPixel = 2;
+  const Experimental::GbtsBinLink link{.magneticField = {2_T, 0.f},
+                                       .radLen = 0.025f};
+
+  for (const bool stereo : {false, true}) {
+    BOOST_TEST_CONTEXT("stereo strip error " << stereo) {
+      const SeederSetup setup =
+          makePixelStripSeeder(detector, {.useStereoStripError = stereo});
+      const Experimental::GbtsTrackingFilter& filter = setup.filter;
+      const Experimental::GbtsTrackingFilter::Config filterConfig =
+          pixelStripFilterConfig({.useStereoStripError = stereo});
+
+      // the track is seeded whole either way
+      const SeedContainer seeds = runPixelStripSeeding(
+          detector, spacePoints, {.useStereoStripError = stereo});
+      checkSeedsAreWellFormed(seeds, spacePoints);
+      BOOST_CHECK(std::ranges::any_of(seeds, [&](const auto& seed) {
+        return seed.spacePointIndices().size() == hits.size() &&
+               seed.spacePointIndices()[0] == hits[0];
+      }));
+
+      // inwards over the pixels
+      State pixels;
+      pixels.initialize(hits[kOuterPixel - 1], hits[kOuterPixel], nodeView,
+                        filterConfig.initialVarianceTransverse,
+                        filterConfig.initialVarianceLongitudinal,
+                        filterConfig.calibrateStrips,
+                        filterConfig.maxStripLengthFraction);
+      BOOST_REQUIRE(filter.update(nodeView, hits[kOuterPixel - 1],
+                                  hits[kOuterPixel], link, pixels));
+      for (std::size_t k = kOuterPixel - 1; k-- > 0;) {
+        BOOST_REQUIRE(
+            filter.update(nodeView, hits[k], hits[k + 1], link, pixels));
+      }
+
+      // then outwards over the track's own strips, at close to the full score
+      State own = pixels;
+      BOOST_REQUIRE(
+          filter.update(nodeView, hits[kOuterPixel + 1], hits[0], link, own));
+      for (std::size_t k = kOuterPixel + 1; k < last; ++k) {
+        BOOST_REQUIRE(filter.update(nodeView, hits[k + 1], hits[k], link, own));
+      }
+      BOOST_CHECK_CLOSE(own.score,
+                        static_cast<float>(last) * filterConfig.addHit, 3.);
+
+      // the other track's first strip: taken when it is anywhere on the
+      // strip, refused from the stereo crossing
+      State other = pixels;
+      BOOST_CHECK_EQUAL(filter.update(nodeView, nodes[1][kOuterPixel + 1],
+                                      hits[0], link, other),
+                        !stereo);
+    }
+  }
 }
 
 BOOST_AUTO_TEST_CASE(AdaptiveTauRatioCuts) {

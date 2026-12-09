@@ -89,7 +89,8 @@ void addSeeding(py::module& mex) {
         c, sigmaTransverse, sigmaLongitudinal, sigmaTransverseStrip,
         weightTransverse, weightLongitudinal, maxDChi2Transverse,
         maxDChi2Longitudinal, addHit, minPtFraction, initialVarianceTransverse,
-        initialVarianceLongitudinal, calibrateStrips, maxStripLengthFraction);
+        initialVarianceLongitudinal, calibrateStrips, maxStripLengthFraction,
+        useStereoStripError);
     patchKwargsConstructor(c);
   }
 

@@ -197,6 +197,11 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
   float nodeY = node.y();
   float nodeZ = node.z();
   float radius = node.r();
+  // with useStereoStripError, the derivatives of where a calibrated strip node
+  // lands along its outer strip, in half-lengths, by phi and cot(theta)
+  bool stereoStripError = false;
+  float alongDPhi = 0;
+  float alongDCot = 0;
 
   // A strip node goes where the path's direction crosses its strips: the
   // direction predicted at the node, in the frame of the head edge, and
@@ -219,6 +224,29 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
           nodeY = point[1];
           nodeZ = point[2];
           radius = fastHypot(nodeX, nodeY);
+          // along = (d . A) / (d . B), A = inner-to-outer separation x inner
+          // half vector, B = inner x outer half vector, so that
+          // d(along)/d(d) = (A - along B) / (d . B)
+          if (m_cfg.useStereoStripError) {
+            const std::array<float, 3>& a =
+                strip->innerToOuterSeparationCrossInnerHalfVector;
+            const std::array<float, 3>& b = strip->innerCrossOuterHalfVector;
+            const float dDotB = directionX * b[0] + directionY * b[1] -
+                                state.longitudinal[1] * b[2];
+            if (dDotB != 0) {
+              const float along = (directionX * a[0] + directionY * a[1] -
+                                   state.longitudinal[1] * a[2]) /
+                                  dDotB;
+              const std::array<float, 3> gradient = {
+                  (a[0] - along * b[0]) / dDotB, (a[1] - along * b[1]) / dDotB,
+                  (a[2] - along * b[2]) / dDotB};
+              // d(direction)/d(phi) = (-dy, dx, 0); the calibration's
+              // direction has -cot(theta) as its z
+              alongDPhi = -directionY * gradient[0] + directionX * gradient[1];
+              alongDCot = -gradient[2];
+              stereoStripError = true;
+            }
+          }
         }
       }
     }
@@ -293,10 +321,35 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
         state.edgeFrame.transformToEdgeFrame(halfStrip[0], halfStrip[1])[1];
     sigmaY =
         fastHypot(m_cfg.sigmaTransverseStrip, halfStripEdgeFrameY * invSqrt3);
+    // in half-lengths of the outer strip
+    float alongSigma = invSqrt3;
+    if (stereoStripError) {
+      // Either strip off across itself by sigmaTransverseStrip moves the
+      // crossing along the outer strip by that over sin(stereo), with
+      // |inner x outer| = |inner| |outer| sin(stereo). The two strips of a
+      // pair are taken as equally long: the calibration details keep the
+      // outer half vector only.
+      const std::array<float, 3>& b = strip->innerCrossOuterHalfVector;
+      const float halfLength =
+          std::sqrt(halfStrip[0] * halfStrip[0] + halfStrip[1] * halfStrip[1] +
+                    halfStrip[2] * halfStrip[2]);
+      const float crossNorm =
+          std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+      const float intrinsic = std::numbers::sqrt2_v<float> *
+                              m_cfg.sigmaTransverseStrip * halfLength /
+                              crossNorm;
+      // the predicted direction: var(phi) = var(sin(phi)) / cos^2(phi)
+      const float varPhi =
+          predictedTransverseCov[3] / std::max(1e-6f, cosPhiEnd * cosPhiEnd);
+      alongSigma = std::min(
+          invSqrt3,
+          std::sqrt(intrinsic * intrinsic + alongDPhi * alongDPhi * varPhi +
+                    alongDCot * alongDCot * predictedLongitudinalCov[2]));
+    }
     sigmaZ = (layerType == GbtsLayerType::Barrel
                   ? std::abs(halfStrip[2])
                   : fastHypot(halfStrip[0], halfStrip[1])) *
-             invSqrt3;
+             alongSigma;
   }
 
   // variance of the measured z as scaledVarZ / rCosPsi2, so that the update
