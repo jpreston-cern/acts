@@ -11,6 +11,9 @@
 #include "Acts/Definitions/Units.hpp"
 #include "Acts/EventData/SeedContainer.hpp"
 #include "Acts/EventData/SpacePointContainer.hpp"
+#include "Acts/Geometry/GeometryContext.hpp"
+#include "Acts/MagneticField/ConstantBField.hpp"
+#include "Acts/MagneticField/MagneticFieldContext.hpp"
 #include "Acts/Seeding/BroadTripletSeedFilter.hpp"
 #include "Acts/Seeding/DoubletSeedFinder.hpp"
 #include "Acts/Seeding/GbtsBinConnection.hpp"
@@ -482,8 +485,8 @@ SeederSetup makeSeeder(
       .stats = std::move(stats),
       .graph = std::move(graph),
       // a 1 GeV minimum pT: the filter keeps |q/pT| to 2/GeV
-      .filter = Experimental::GbtsTrackingFilter(filterConfig, geometry,
-                                                 1_GeV, makeLogger()),
+      .filter = Experimental::GbtsTrackingFilter(filterConfig, geometry, 1_GeV,
+                                                 makeLogger()),
       .bFieldInZ = 2_T,
   };
 }
@@ -862,6 +865,67 @@ BOOST_AUTO_TEST_CASE(SeedsFromDisplacedTracks) {
   for (std::size_t track = 0; track < tracks.size(); ++track) {
     BOOST_CHECK_EQUAL(tally.seeds[track], 1u);
     BOOST_CHECK_EQUAL(tally.longest[track], tally.hits[track]);
+  }
+}
+
+// A selector given the geometry's bin links steps the filter in their field:
+// links at the field of its own configuration give the same seeds and fits,
+// links at half of it fits of twice the q/pT.
+BOOST_AUTO_TEST_CASE(LinkGeometryGivesTheFilterItsField) {
+  const ToyDetector detector = stripBarrelDetector();
+  const std::vector<Track> tracks = makeDisplacedTracks();
+  const SpacePointContainer spacePoints = makeSpacePoints(detector, tracks);
+  const SeederSetup setup = makeSeeder(detector);
+  const Experimental::TripletGbtsNodes nodes = makeNodes(setup, spacePoints);
+
+  using Fits = std::vector<std::optional<Experimental::GbtsSeedFit>>;
+  const auto run = [&](const Experimental::TripletGbtsSeedSelector& selector) {
+    SeedContainer seeds;
+    seeds.assignSpacePointContainer(spacePoints);
+    Fits fits;
+    selector.createSeeds(nodes,
+                         setup.graph->buildTheGraph(nodes, setup.bFieldInZ),
+                         setup.filter, seeds, &fits);
+    std::vector<std::vector<std::uint32_t>> hits;
+    for (const auto& seed : seeds) {
+      const auto indices = seed.spacePointIndices();
+      hits.emplace_back(indices.begin(), indices.end());
+    }
+    return std::pair{hits, fits};
+  };
+  const auto fillLinks = [&](const double bz) {
+    const ConstantBField field(Vector3(0., 0., bz));
+    setup.geometry->fillLinkFieldAndMaterial(
+        &field, MagneticFieldContext{}, nullptr,
+        GeometryContext::dangerouslyDefaultConstruct());
+  };
+
+  const auto [hits, fits] = run(setup.selector);
+  BOOST_REQUIRE_EQUAL(hits.size(), tracks.size());
+
+  Experimental::TripletGbtsSeedSelector::Config config =
+      setup.selector.config();
+  config.linkGeometry = setup.geometry;
+  const Experimental::TripletGbtsSeedSelector withLinks(
+      config, getDefaultLogger("TripletGbtsTest", Logging::Level::WARNING));
+
+  fillLinks(config.magneticField[0]);
+  const auto [sameHits, sameFits] = run(withLinks);
+  BOOST_CHECK(sameHits == hits);
+  BOOST_REQUIRE_EQUAL(sameFits.size(), fits.size());
+  for (std::size_t i = 0; i < fits.size(); ++i) {
+    BOOST_REQUIRE(fits[i].has_value() && sameFits[i].has_value());
+    BOOST_CHECK_EQUAL(sameFits[i]->qOverPt, fits[i]->qOverPt);
+    BOOST_CHECK_EQUAL(sameFits[i]->position, fits[i]->position);
+  }
+
+  fillLinks(0.5 * config.magneticField[0]);
+  const auto [halfHits, halfFits] = run(withLinks);
+  BOOST_CHECK(halfHits == hits);
+  BOOST_REQUIRE_EQUAL(halfFits.size(), fits.size());
+  for (std::size_t i = 0; i < fits.size(); ++i) {
+    BOOST_REQUIRE(halfFits[i].has_value());
+    BOOST_CHECK_CLOSE(halfFits[i]->qOverPt, 2 * fits[i]->qOverPt, 1.);
   }
 }
 

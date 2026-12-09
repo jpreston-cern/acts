@@ -10,6 +10,7 @@
 
 #include "Acts/Definitions/Units.hpp"
 #include "Acts/EventData/SeedContainer.hpp"
+#include "Acts/Seeding/GbtsGeometry.hpp"
 #include "Acts/Seeding/GbtsSeedFit.hpp"
 #include "Acts/Seeding/GbtsTrackingFilter.hpp"
 #include "Acts/Seeding/TripletGbtsNodes.hpp"
@@ -24,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -64,6 +66,11 @@ class TripletGbtsSeedSelector {
     std::array<float, 2> magneticField = {2 * UnitConstants::T, 0.f};
     /// See `magneticField`.
     float radLen = 0.025f;
+    /// If set, each filter step takes the field and radiation lengths of this
+    /// geometry's bin link between the eta bins of its two nodes, filled for
+    /// example with `GbtsGeometry::fillLinkFieldAndMaterial`, and
+    /// `magneticField` and `radLen` where the geometry has no such link.
+    std::shared_ptr<const GbtsGeometry> linkGeometry;
 
     // Seed splitting: a candidate of `minSplitSeedSize` to `maxSplitSeedSize`
     // space points below `maxSeedSplitEta` whose triplets disagree in
@@ -280,6 +287,17 @@ class TripletGbtsSeedSelector {
   /// The field and material of every step of the tracking filter, from
   /// `Config::magneticField` and `Config::radLen`
   GbtsBinLink m_link;
+  /// The bin links of `Config::linkGeometry` by (inner bin, outer bin)
+  std::unordered_map<std::uint64_t, const GbtsBinLink*> m_binLinks;
+
+  /// The field and material of a filter step between two nodes
+  /// @param nodeView View of the node positions and layers
+  /// @param inner Inner node of the step
+  /// @param outer Outer node of the step
+  /// @return The bin link of `Config::linkGeometry`, or `m_link`
+  const GbtsBinLink& linkFor(const detail::GbtsNodeView& nodeView,
+                             SpacePointIndex inner,
+                             SpacePointIndex outer) const;
   std::unique_ptr<const Logger> m_logger;
 };
 

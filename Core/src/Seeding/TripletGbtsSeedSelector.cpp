@@ -113,6 +113,15 @@ TripletGbtsSeedSelector::TripletGbtsSeedSelector(
     : m_cfg(config),
       m_link{.magneticField = config.magneticField, .radLen = config.radLen},
       m_logger(std::move(logger)) {
+  // the bin link of every (inner bin, outer bin) pair of the link geometry
+  if (m_cfg.linkGeometry != nullptr) {
+    for (const GbtsBinGroup& group : m_cfg.linkGeometry->binGroups()) {
+      for (const GbtsBinLink& link : group.links) {
+        m_binLinks.emplace(
+            (static_cast<std::uint64_t>(group.bin) << 32) | link.bin, &link);
+      }
+    }
+  }
   if (!m_cfg.tripletQualityLeverEdges.empty() &&
       (m_cfg.minTripletQualityPerLever.size() + 1 !=
            m_cfg.tripletQualityLeverEdges.size() ||
@@ -463,8 +472,10 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
           }
         }
         State innerState = state;
-        if (filter.update(nodeView, edgeStorage[inner].n1,
-                          edgeStorage[inner].n2, m_link, innerState)) {
+        if (filter.update(
+                nodeView, edgeStorage[inner].n1, edgeStorage[inner].n2,
+                linkFor(nodeView, edgeStorage[inner].n1, edgeStorage[inner].n2),
+                innerState)) {
           self(self, inner, innerState);
         }
       }
@@ -479,7 +490,8 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
         head.n1, head.n2, nodeView, filterCfg.initialVarianceTransverse,
         filterCfg.initialVarianceLongitudinal, filterCfg.calibrateStrips,
         filterCfg.maxStripLengthFraction);
-    return filter.update(nodeView, head.n1, head.n2, m_link, state);
+    return filter.update(nodeView, head.n1, head.n2,
+                         linkFor(nodeView, head.n1, head.n2), state);
   };
 
   if (m_cfg.pixelsInwardStripsOutward && !nodeView.stripIndex.empty()) {
@@ -562,8 +574,10 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
           const std::uint32_t outer = outLinks[k];
           State outerState = state;
           // from the strip this state is at, the inner node of `outer`
-          if (filter.update(nodeView, edgeStorage[outer].n2, edgeStorage[e].n2,
-                            m_link, outerState)) {
+          if (filter.update(
+                  nodeView, edgeStorage[outer].n2, edgeStorage[e].n2,
+                  linkFor(nodeView, edgeStorage[e].n2, edgeStorage[outer].n2),
+                  outerState)) {
             self(self, outer, outerState);
           }
         }
@@ -611,7 +625,9 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
         // the state is at the path's innermost pixel, not at the head's
         // outer node: the first strip is reached from there
         if (filter.update(nodeView, edgeStorage[outer].n2,
-                          edgeStorage[bestPath.back()].n1, m_link,
+                          edgeStorage[bestPath.back()].n1,
+                          linkFor(nodeView, edgeStorage[bestPath.back()].n1,
+                                  edgeStorage[outer].n2),
                           outerState)) {
           extend(extend, outer, outerState);
         }
@@ -842,47 +858,59 @@ TripletGbtsSeedSelector::makeSeedCandidates(
     // x' along it (inwards), and z linear in the transverse arc length, taken
     // at the last node it was updated with: the innermost one for a chain
     // searched inwards, the outermost for one extended outwards
-    // (`GbtsTrackingFilter::update` steps either way). Taken back along the
-    // circle to the innermost node, which leaves an inward chain's state as it
-    // is.
+    // (`GbtsTrackingFilter::update` steps either way). Taken back node by node
+    // to the innermost one, each step bent in the field of its own link, as
+    // the filter bent it; an inward chain's state is there already.
     if (withFits) {
-      const detail::GbtsNodeProxy inner = nodeView[vN.front()];
       const detail::GbtsEdgeFrame& frame = rs.edgeFrame;
-      const double innerX = static_cast<double>(inner.x()) * frame.cosAngle +
-                            static_cast<double>(inner.y()) * frame.sinAngle;
-      const double step = innerX - rs.edgeFrameX;
+      const auto frameX = [&](const SpacePointIndex n) {
+        const detail::GbtsNodeProxy node = nodeView[n];
+        return static_cast<double>(node.x()) * frame.cosAngle +
+               static_cast<double>(node.y()) * frame.sinAngle;
+      };
       const double qOverPt = rs.transverse[2];
       const double cotTheta = rs.longitudinal[1];
-      // Bz - cot(theta) * Br, as the filter bends the steps
-      const double field =
-          m_link.magneticField[0] - cotTheta * m_link.magneticField[1];
-      const double sinStart = rs.transverse[1];
-      double sinEnd = sinStart + qOverPt * field * step;
-      // a circle that turns past the head's normal is left at the state
-      const bool turns = !(std::abs(sinEnd) < 1);
-      const double travelled = turns ? 0. : step;
-      if (turns) {
-        sinEnd = sinStart;
+      double x = rs.edgeFrameX;
+      double y = rs.transverse[0];
+      double z = rs.longitudinal[0];
+      double radius = rs.radius;
+      double sinPhi = rs.transverse[1];
+      std::size_t at =
+          std::abs(frameX(vN.back()) - x) < std::abs(frameX(vN.front()) - x)
+              ? vN.size() - 1
+              : 0;
+      for (; at > 0; --at) {
+        const SpacePointIndex target = vN[at - 1];
+        const GbtsBinLink& link = linkFor(nodeView, target, vN[at]);
+        // Bz - cot(theta) * Br, as the filter bends the steps
+        const double field =
+            link.magneticField[0] - cotTheta * link.magneticField[1];
+        const double step = frameX(target) - x;
+        const double sinEnd = sinPhi + qOverPt * field * step;
+        // a circle that turns past the head's normal stops here
+        if (!(std::abs(sinEnd) < 1)) {
+          break;
+        }
+        const double cosStart = std::sqrt(1 - sinPhi * sinPhi);
+        const double cosEnd = std::sqrt(1 - sinEnd * sinEnd);
+        const double dy = step * (sinPhi + sinEnd) / (cosStart + cosEnd);
+        const double chord = std::hypot(step, dy);
+        const double curvature = qOverPt * field;
+        const double arc =
+            chord * (1 + chord * chord * curvature * curvature / 24.);
+        const double targetR = nodeView[target].r();
+        z += cotTheta * std::copysign(arc, targetR - radius);
+        x += step;
+        y += dy;
+        radius = targetR;
+        sinPhi = sinEnd;
       }
-      const double cosStart = std::sqrt(1 - sinStart * sinStart);
-      const double cosEnd = std::sqrt(1 - sinEnd * sinEnd);
-      const double y = rs.transverse[0] +
-                       travelled * (sinStart + sinEnd) / (cosStart + cosEnd);
-      const double chordY = y - rs.transverse[0];
-      const double chord = std::hypot(travelled, chordY);
-      const double curvature = qOverPt * field;
-      const double arc =
-          chord * (1 + chord * chord * curvature * curvature / 24.);
-      const double z =
-          rs.longitudinal[0] +
-          cotTheta *
-              std::copysign(arc, static_cast<double>(inner.r()) - rs.radius);
-      const double x = rs.edgeFrameX + travelled;
+      const double cosPhi = std::sqrt(1 - sinPhi * sinPhi);
       // the direction the state moves in, inwards; the seed points outwards
       const double directionX =
-          cosEnd * frame.cosAngle - sinEnd * frame.sinAngle;
+          cosPhi * frame.cosAngle - sinPhi * frame.sinAngle;
       const double directionY =
-          cosEnd * frame.sinAngle + sinEnd * frame.cosAngle;
+          cosPhi * frame.sinAngle + sinPhi * frame.cosAngle;
       candidate.fit = GbtsSeedFit{
           .position = Vector3(x * frame.cosAngle - y * frame.sinAngle,
                               x * frame.sinAngle + y * frame.cosAngle, z),
@@ -1031,6 +1059,24 @@ void TripletGbtsSeedSelector::writeSeeds(
       write(seed.quality, std::nullopt);
     }
   }
+}
+
+const GbtsBinLink& TripletGbtsSeedSelector::linkFor(
+    const detail::GbtsNodeView& nodeView, const SpacePointIndex inner,
+    const SpacePointIndex outer) const {
+  const GbtsGeometry* geometry = m_cfg.linkGeometry.get();
+  if (geometry == nullptr) {
+    return m_link;
+  }
+  const auto bin = [&](const SpacePointIndex n) {
+    const detail::GbtsNodeProxy node = nodeView[n];
+    const GbtsLayerIndex layer = node.layer();
+    return geometry->layerBinning(layer).firstBin +
+           geometry->etaBin(layer, node.z(), node.r());
+  };
+  const auto it = m_binLinks.find(
+      (static_cast<std::uint64_t>(bin(inner)) << 32) | bin(outer));
+  return it == m_binLinks.end() ? m_link : *it->second;
 }
 
 }  // namespace Acts::Experimental
