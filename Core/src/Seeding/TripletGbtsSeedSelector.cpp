@@ -143,9 +143,9 @@ void TripletGbtsSeedSelector::createSeeds(
     ACTS_WARNING("Missing edges or edge connections");
   }
 
-  SeedCandidates candidates =
-      makeSeedCandidates(nodeView, graph, findPaths(nodeView, graph, filter),
-                         outputFits != nullptr);
+  SeedCandidates candidates = makeSeedCandidates(
+      nodeView, graph, filter, findPaths(nodeView, graph, filter),
+      outputFits != nullptr);
 
   // read off the candidates' paths now, applied after the clone removal
   const std::vector<bool> below =
@@ -780,7 +780,8 @@ std::uint32_t TripletGbtsSeedSelector::minPathLength(
 TripletGbtsSeedSelector::SeedCandidates
 TripletGbtsSeedSelector::makeSeedCandidates(
     const detail::GbtsNodeView& nodeView, const detail::TripletGbtsGraph& graph,
-    std::vector<FittedPath> paths, const bool withFits) const {
+    const GbtsTrackingFilter& filter, std::vector<FittedPath> paths,
+    const bool withFits) const {
   SeedCandidates result;
   std::vector<SeedCandidate>& vSeedCandidates = result.candidates;
 
@@ -918,6 +919,62 @@ TripletGbtsSeedSelector::makeSeedCandidates(
           .cotTheta = cotTheta,
           .qOverPt = qOverPt,
           .pathScore = rs.score};
+    }
+
+    // A seed of pixel and strip nodes, 4 or more, whose innermost node does
+    // not fit the others loses it: refitted out-to-in with the chi2 cuts off,
+    // the innermost node is the last one taken, against a fit of all the
+    // others, which is the state at the second node.
+    const auto isPixel = [&](const SpacePointIndex n) {
+      return nodeView.strip(n) == nullptr;
+    };
+    if (m_cfg.maxInnermostChi2 > 0 && withFits && candidate.fit.has_value() &&
+        vN.size() >= 4 && std::ranges::any_of(vN, isPixel) &&
+        !std::ranges::all_of(vN, isPixel)) {
+      using State = detail::GbtsEdgeState;
+      const GbtsTrackingFilter::Config& filterCfg = filter.config();
+      const std::size_t n = vN.size();
+      State refit;
+      refit.initialize(
+          vN[n - 2], vN[n - 1], nodeView, filterCfg.initialVarianceTransverse,
+          filterCfg.initialVarianceLongitudinal, filterCfg.calibrateStrips,
+          filterCfg.maxStripLengthFraction);
+      std::optional<State> atSecond;
+      std::array<float, 2> chi2{};
+      bool ok = true;
+      for (std::size_t k = n - 1; ok && k-- > 0;) {
+        ok = filter.updateWithoutChi2Cuts(nodeView, vN[k], vN[k + 1],
+                                          linkFor(nodeView, vN[k], vN[k + 1]),
+                                          refit, chi2);
+        if (ok && k == 1) {
+          atSecond = refit;
+        }
+      }
+      if (ok && chi2[0] + chi2[1] > m_cfg.maxInnermostChi2 &&
+          atSecond.has_value() && std::abs(atSecond->transverse[1]) < 1) {
+        const detail::GbtsEdgeFrame& frame = atSecond->edgeFrame;
+        const double sinPhi = atSecond->transverse[1];
+        const double cosPhi = std::sqrt(1 - sinPhi * sinPhi);
+        const double x = atSecond->edgeFrameX;
+        const double y = atSecond->transverse[0];
+        // the direction the state moves in, inwards; the seed points outwards
+        const double directionX =
+            cosPhi * frame.cosAngle - sinPhi * frame.sinAngle;
+        const double directionY =
+            cosPhi * frame.sinAngle + sinPhi * frame.cosAngle;
+        candidate.fit = GbtsSeedFit{
+            .position = Vector3(x * frame.cosAngle - y * frame.sinAngle,
+                                x * frame.sinAngle + y * frame.cosAngle,
+                                atSecond->longitudinal[0]),
+            .phi = std::atan2(-directionY, -directionX),
+            .cotTheta = atSecond->longitudinal[1],
+            .qOverPt = atSecond->transverse[2],
+            .pathScore = candidate.fit->pathScore};
+        vN.erase(vN.begin());
+        // the innermost edge, the one to the dropped node
+        edges.pop_back();
+        candidate.forSeedSplitting = false;
+      }
     }
 
     candidate.nodes = std::move(vN);

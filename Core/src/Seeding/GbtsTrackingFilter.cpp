@@ -167,6 +167,21 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
                                 const SpacePointIndex /*previousNode*/,
                                 const GbtsBinLink& link,
                                 detail::GbtsEdgeState& state) const {
+  return updateImpl(nodeView, newNode, link, state, nullptr);
+}
+
+bool GbtsTrackingFilter::updateWithoutChi2Cuts(
+    const detail::GbtsNodeView& nodeView, const SpacePointIndex newNode,
+    const SpacePointIndex /*previousNode*/, const GbtsBinLink& link,
+    detail::GbtsEdgeState& state, std::array<float, 2>& chi2) const {
+  return updateImpl(nodeView, newNode, link, state, &chi2);
+}
+
+bool GbtsTrackingFilter::updateImpl(const detail::GbtsNodeView& nodeView,
+                                    const SpacePointIndex newNode,
+                                    const GbtsBinLink& link,
+                                    detail::GbtsEdgeState& state,
+                                    std::array<float, 2>* chi2) const {
   // scattering at the previous node, prediction to the new node, chi2 cuts
   // and score, Kalman update, then the q/pT and z0 cuts. The steps are signed
   // and the frame is the head edge's, so the same update goes inwards (the
@@ -378,8 +393,10 @@ bool GbtsTrackingFilter::update(const detail::GbtsNodeView& nodeView,
 
   const float chi2Y = residualY * residualY * invResidualVarY;
   const float chi2Z = residualZ * residualZ * invResidualVarZ;
-  if (!(chi2Y <= m_cfg.maxDChi2Transverse &&
-        chi2Z <= m_cfg.maxDChi2Longitudinal)) {
+  if (chi2 != nullptr) {
+    *chi2 = {chi2Y, chi2Z};
+  } else if (!(chi2Y <= m_cfg.maxDChi2Transverse &&
+               chi2Z <= m_cfg.maxDChi2Longitudinal)) {
     return false;
   }
 

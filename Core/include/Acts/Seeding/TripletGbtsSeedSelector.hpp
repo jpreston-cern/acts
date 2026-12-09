@@ -71,6 +71,13 @@ class TripletGbtsSeedSelector {
     /// example with `GbtsGeometry::fillLinkFieldAndMaterial`, and
     /// `magneticField` and `radLen` where the geometry has no such link.
     std::shared_ptr<const GbtsGeometry> linkGeometry;
+    /// A seed of pixel and strip space points, 4 or more, whose innermost
+    /// space point has a chi2 (edgeFrameY plus z) above this against a fit of
+    /// the others loses it, and that fit becomes the seed's: the innermost
+    /// space point of such a seed is the one most often of another particle.
+    /// The check refits the seed out-to-in, so it needs the seed fits
+    /// (`createSeeds` with `outputFits`). 0 off.
+    float maxInnermostChi2 = 0.f;
 
     // Seed splitting: a candidate of `minSplitSeedSize` to `maxSplitSeedSize`
     // space points below `maxSeedSplitEta` whose triplets disagree in
@@ -244,8 +251,15 @@ class TripletGbtsSeedSelector {
 
   /// The candidates of the fitted paths, ranked, with their fits at the
   /// innermost node if asked for.
+  /// @param nodeView View of the node positions and layers
+  /// @param graph The graph, ordered outside in
+  /// @param filter Tracking filter, which fitted the paths
+  /// @param paths The fitted paths
+  /// @param withFits Whether to make the candidates' fits
+  /// @return The candidates and their ranking
   SeedCandidates makeSeedCandidates(const detail::GbtsNodeView& nodeView,
                                     const detail::TripletGbtsGraph& graph,
+                                    const GbtsTrackingFilter& filter,
                                     std::vector<FittedPath> paths,
                                     bool withFits) const;
 

@@ -1217,6 +1217,89 @@ BOOST_AUTO_TEST_CASE(HybridSearchStripChainsEndAtTheirInnermostStrip) {
   }
 }
 
+// Two pixels and four strips per track, the pixels searched inwards first: the
+// head pixel pair starts the fit, so its inner pixel is never checked against
+// the rest of the path, and a pixel 1.5 mm off the track stays on the
+// seed. maxInnermostChi2 checks it against a fit of the others and drops
+// it, the seed's fit then at the next pixel; the other tracks keep theirs.
+BOOST_AUTO_TEST_CASE(HybridSeedsDropAnInnermostSpacePointOffTheTrack) {
+  const ToyDetector detector = pixelStripBarrelDetector();
+  const std::vector<Track> tracks = {
+      promptTrack(0.5f, 0.3f), promptTrack(1.5f, 0.1f),
+      promptTrack(2.5f, -0.2f), promptTrack(-1.f, 0.4f)};
+  // the two outer pixels and the four strips
+  const std::vector<std::pair<std::size_t, std::size_t>> layers(tracks.size(),
+                                                                {1, 7});
+  constexpr float kOffTrack = 1.5f;
+
+  SpacePointContainer spacePoints = makeSpacePoints(detector, tracks, 3.f);
+  auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
+  auto layerColumn =
+      spacePoints.column<Experimental::GbtsLayerIndex>("gbtsLayerIndex");
+  std::uint32_t moved = 0;
+  for (auto sp : spacePoints) {
+    if (sp.extra(trackColumn) == 0 && sp.extra(layerColumn) == 1) {
+      const float phi = sp.phi();
+      sp.x() -= kOffTrack * std::sin(phi);
+      sp.y() += kOffTrack * std::cos(phi);
+      sp.r() = std::hypot(sp.x(), sp.y());
+      sp.phi() = std::atan2(sp.y(), sp.x());
+      moved = sp.index();
+    }
+  }
+
+  // per track: the seed's space points, and the radius of its fit
+  const auto seedsPerTrack = [&](const float maxInnermostChi2) {
+    const SeederSetup setup = makeSeeder(
+        detector, {},
+        [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
+          selector.pixelsInwardStripsOutward = true;
+          selector.maxInnermostChi2 = maxInnermostChi2;
+        },
+        {}, true);
+    const Experimental::TripletGbtsNodes nodes = makeNodes(setup, spacePoints);
+    SeedContainer seeds;
+    seeds.assignSpacePointContainer(spacePoints);
+    std::vector<std::optional<Experimental::GbtsSeedFit>> fits;
+    setup.selector.createSeeds(
+        nodes, chainGraph(nodes, spacePoints, tracks.size(), layers),
+        setup.filter, seeds, &fits);
+    BOOST_REQUIRE_EQUAL(fits.size(), seeds.size());
+    std::vector<std::pair<std::vector<std::uint32_t>, float>> result(
+        tracks.size());
+    std::size_t i = 0;
+    for (const auto& seed : seeds) {
+      const auto indices = seed.spacePointIndices();
+      const std::uint32_t track = spacePoints.at(indices[0]).extra(trackColumn);
+      BOOST_REQUIRE(fits[i].has_value());
+      result.at(track) = {
+          {indices.begin(), indices.end()},
+          static_cast<float>(fits[i]->position.head<2>().norm())};
+      ++i;
+    }
+    return result;
+  };
+
+  const auto kept = seedsPerTrack(0.f);
+  const auto trimmed = seedsPerTrack(9.f);
+  for (std::size_t track = 0; track < tracks.size(); ++track) {
+    BOOST_TEST_CONTEXT("track " << track) {
+      BOOST_CHECK_EQUAL(kept[track].first.size(), 6u);
+      BOOST_CHECK_CLOSE(kept[track].second, 80.f, 1.);
+      if (track == 0) {
+        BOOST_CHECK_EQUAL(kept[track].first.front(), moved);
+        BOOST_CHECK(std::vector<std::uint32_t>(kept[track].first.begin() + 1,
+                                               kept[track].first.end()) ==
+                    trimmed[track].first);
+        BOOST_CHECK_CLOSE(trimmed[track].second, 120.f, 1.);
+      } else {
+        BOOST_CHECK(trimmed[track].first == kept[track].first);
+        BOOST_CHECK_EQUAL(trimmed[track].second, kept[track].second);
+      }
+    }
+  }
+}
+
 // A mixed path with fewer than mixedFewPixels pixels needs mixedMinStrips
 // strips; short of them, the pixels make the seed on their own. The same with
 // the strips searched inwards with the pixels.

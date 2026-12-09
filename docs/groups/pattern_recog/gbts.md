@@ -386,6 +386,7 @@ selector searches such a graph in two directions:
 | --- | --- |
 | `pixelsInwardStripsOutward` | search each pixel head's path inwards first, then pick up strip space points outwards from its outer node with `GbtsTrackingFilter::update` stepping outwards, each strip edge reached ending a candidate; chains of strips alone are searched inwards and end at their innermost strip edge |
 | `mixedMinStrips`, `mixedFewPixels` | a path with both pixel and strip space points but fewer than `mixedFewPixels` pixel ones needs at least `mixedMinStrips` strip ones |
+| `maxInnermostChi2` | a seed of pixel and strip space points, 4 or more, refitted out-to-in, loses its innermost space point if that does not fit the others, the fit of the others becoming the seed's |
 | `linkGeometry` | step the filter with the field and radiation lengths of the geometry's bin link between each step's two eta bins, as the prompt graph's edges are, instead of `magneticField` and `radLen` for every step |
 
 The filter's own `calibrateStrips` places each strip space point where the

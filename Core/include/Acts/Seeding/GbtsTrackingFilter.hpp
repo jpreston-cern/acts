@@ -123,6 +123,24 @@ class GbtsTrackingFilter final {
               SpacePointIndex previousNode, const GbtsBinLink& link,
               detail::GbtsEdgeState& state) const;
 
+  /// As `update`, but the new node is taken whatever its chi2, which is
+  /// returned: to check a node against the rest of a path, as the innermost
+  /// one of a seed against a fit of the others.
+  /// @param nodeView View of the node positions and layers
+  /// @param newNode Node to update with
+  /// @param previousNode Node the state was last updated with, see `update`
+  /// @param link Field and material between the two nodes
+  /// @param state State at `previousNode`
+  /// @param chi2 Set to the new node's chi2 in edgeFrameY and in z, if the
+  ///        step gets as far as the measurement
+  /// @return False if the node is rejected by one of the other cuts
+  bool updateWithoutChi2Cuts(const detail::GbtsNodeView& nodeView,
+                             SpacePointIndex newNode,
+                             SpacePointIndex previousNode,
+                             const GbtsBinLink& link,
+                             detail::GbtsEdgeState& state,
+                             std::array<float, 2>& chi2) const;
+
  private:
   // Only the seeder walks the edge graph.
   friend class GraphBasedTrackSeeder;
@@ -150,6 +168,18 @@ class GbtsTrackingFilter final {
   /// @return False if the node is rejected
   bool update(const detail::GbtsNodeView& nodeView, const GbtsEdge& edge,
               detail::GbtsEdgeState& state) const;
+
+  /// The update of `update` and `updateWithoutChi2Cuts`
+  /// @param nodeView View of the node positions and layers
+  /// @param newNode Node to update with
+  /// @param link Field and material between the two nodes
+  /// @param state State to update
+  /// @param chi2 If not null, set to the new node's chi2, and the chi2 cuts
+  ///        not applied
+  /// @return False if the node is rejected
+  bool updateImpl(const detail::GbtsNodeView& nodeView, SpacePointIndex newNode,
+                  const GbtsBinLink& link, detail::GbtsEdgeState& state,
+                  std::array<float, 2>* chi2) const;
 
   /// Get layer type from layer index
   /// @param layerIndex Layer index
