@@ -70,13 +70,32 @@ class TripletGbtsSeedSelector {
     /// example with `GbtsGeometry::fillLinkFieldAndMaterial`, and
     /// `magneticField` and `radLen` where the geometry has no such link.
     std::shared_ptr<const GbtsGeometry> linkGeometry;
-    /// A seed of pixel and strip space points, 4 or more, whose innermost
-    /// space point has a chi2 (edgeFrameY plus z) above this against a fit of
-    /// the others loses it, and that fit becomes the seed's: the innermost
+    // The fits of the seeds of 4 or more space points, which need the seed
+    // fits (`createSeeds` with `outputFits`).
+
+    /// Refit a seed out-to-in over all its space points, the chi2 cuts off,
+    /// and give it that fit at its innermost space point in place of the
+    /// search's: the search fits a path from its head, so its innermost space
+    /// points weigh least in the search's fit.
+    bool refitSeeds = false;
+    /// Calibrate a seed's strip space points once more with the direction of
+    /// that refit at each, taken out along its circle from the innermost space
+    /// point, and refit it with them: a direction from the whole seed in place
+    /// of the one predicted from the space points further out. The along-strip
+    /// errors then take that direction's uncertainty
+    /// (`GbtsTrackingFilter::Config::useStereoStripError`).
+    bool recalibrateStrips = false;
+    /// A seed of pixel and strip space points whose innermost space point has
+    /// a chi2 (edgeFrameY plus z) above this against the fit of the others in
+    /// the last refit loses it, and that fit becomes the seed's: the innermost
     /// space point of such a seed is the one most often of another particle.
-    /// The check refits the seed out-to-in, so it needs the seed fits
-    /// (`createSeeds` with `outputFits`). 0 off.
+    /// 0 off.
     float maxInnermostChi2 = 0.f;
+    /// A seed of 5 or more that lost its innermost space point by
+    /// `maxInnermostChi2` loses the next one too, if a pixel one, when its
+    /// chi2 against the fit of the others further out is above this; the seed
+    /// then takes that fit. 0 off.
+    float maxSecondInnermostChi2 = 0.f;
 
     /// A candidate is a clone when a single better candidate that was kept
     /// holds more than this fraction of its space points. Unlike the GBTS
@@ -232,6 +251,45 @@ class TripletGbtsSeedSelector {
   const Logger& logger() const { return *m_logger; }
 
   Config m_cfg;
+
+  /// An out-to-in refit of a seed over all its nodes, the chi2 cuts off.
+  struct Refit {
+    /// The state at the innermost node, if every update went through and its
+    /// circle has not turned past the head's normal
+    std::optional<detail::GbtsEdgeState> state;
+    /// The states at the second and the third node, if reached
+    std::optional<detail::GbtsEdgeState> atSecond;
+    std::optional<detail::GbtsEdgeState> atThird;
+    /// The chi2 (edgeFrameY plus z) of the innermost node and of the second
+    /// one, against the state before it; -1 if not reached
+    float innermostChi2 = -1.f;
+    float secondChi2 = -1.f;
+  };
+
+  /// @param nodeView View of the node positions and layers
+  /// @param filter Tracking filter
+  /// @param nodes The seed's nodes, innermost first, at least 2
+  /// @param directions Directions to calibrate the strip nodes with, if not
+  ///        null
+  /// @return The refit
+  Refit refit(const detail::GbtsNodeView& nodeView,
+              const GbtsTrackingFilter& filter,
+              std::span<const SpacePointIndex> nodes,
+              const detail::GbtsStripDirections* directions) const;
+
+  /// @param nodeView View of the node positions and layers
+  /// @param nodes The seed's nodes, innermost first
+  /// @param state A fit of the seed at its innermost node
+  /// @return The fit's direction at each strip node, and its uncertainty
+  detail::GbtsStripDirections stripDirections(
+      const detail::GbtsNodeView& nodeView,
+      std::span<const SpacePointIndex> nodes,
+      const detail::GbtsEdgeState& state) const;
+
+  /// @param state A filter state
+  /// @param pathScore The seed's score in the search
+  /// @return The seed fit of the state, at its node
+  static GbtsSeedFit fitOf(const detail::GbtsEdgeState& state, float pathScore);
 
   /// The field and material of every step of the tracking filter, from
   /// `Config::magneticField` and `Config::radLen`

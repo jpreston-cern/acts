@@ -1186,6 +1186,62 @@ BOOST_AUTO_TEST_CASE(HybridSearchStripChainsEndAtTheirInnermostStrip) {
   }
 }
 
+/// Per track, the space points of its seed and the radius of the seed's fit,
+/// from a hand-made graph of `pixelStripBarrelDetector` whose chains take
+/// `layers`.
+std::vector<std::pair<std::vector<std::uint32_t>, float>> hybridSeedsPerTrack(
+    const ToyDetector& detector, const SpacePointContainer& spacePoints,
+    const std::size_t nTracks,
+    const std::vector<std::pair<std::size_t, std::size_t>>& layers,
+    const std::function<void(Experimental::TripletGbtsSeedSelector::Config&)>&
+        configure) {
+  const SeederSetup setup = makeSeeder(detector, {}, configure, {}, true);
+  const Experimental::TripletGbtsNodes nodes = makeNodes(setup, spacePoints);
+  SeedContainer seeds;
+  seeds.assignSpacePointContainer(spacePoints);
+  std::vector<std::optional<Experimental::GbtsSeedFit>> fits;
+  setup.selector.createSeeds(nodes,
+                             chainGraph(nodes, spacePoints, nTracks, layers),
+                             setup.filter, seeds, &fits);
+  BOOST_REQUIRE_EQUAL(fits.size(), seeds.size());
+  const auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
+  std::vector<std::pair<std::vector<std::uint32_t>, float>> result(nTracks);
+  std::size_t i = 0;
+  for (const auto& seed : seeds) {
+    const auto indices = seed.spacePointIndices();
+    const std::uint32_t track = spacePoints.at(indices[0]).extra(trackColumn);
+    BOOST_REQUIRE(fits[i].has_value());
+    result.at(track) = {{indices.begin(), indices.end()},
+                        static_cast<float>(fits[i]->position.head<2>().norm())};
+    ++i;
+  }
+  return result;
+}
+
+/// Moves the space points of a track on some layers across the track.
+/// @return The moved space points, by layer
+std::vector<std::uint32_t> moveOffTrack(
+    SpacePointContainer& spacePoints, const std::uint32_t track,
+    const std::vector<Experimental::GbtsLayerIndex>& layers,
+    const float distance) {
+  auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
+  auto layerColumn =
+      spacePoints.column<Experimental::GbtsLayerIndex>("gbtsLayerIndex");
+  std::vector<std::uint32_t> moved(layers.size());
+  for (auto sp : spacePoints) {
+    const auto at = std::ranges::find(layers, sp.extra(layerColumn));
+    if (sp.extra(trackColumn) == track && at != layers.end()) {
+      const float phi = sp.phi();
+      sp.x() -= distance * std::sin(phi);
+      sp.y() += distance * std::cos(phi);
+      sp.r() = std::hypot(sp.x(), sp.y());
+      sp.phi() = std::atan2(sp.y(), sp.x());
+      moved[at - layers.begin()] = sp.index();
+    }
+  }
+  return moved;
+}
+
 // Two pixels and four strips per track, the pixels searched inwards first: the
 // head pixel pair starts the fit, so its inner pixel is never checked against
 // the rest of the path, and a pixel 1.5 mm off the track stays on the
@@ -1199,53 +1255,16 @@ BOOST_AUTO_TEST_CASE(HybridSeedsDropAnInnermostSpacePointOffTheTrack) {
   // the two outer pixels and the four strips
   const std::vector<std::pair<std::size_t, std::size_t>> layers(tracks.size(),
                                                                 {1, 7});
-  constexpr float kOffTrack = 1.5f;
 
   SpacePointContainer spacePoints = makeSpacePoints(detector, tracks, 3.f);
-  auto trackColumn = spacePoints.column<std::uint32_t>("trackId");
-  auto layerColumn =
-      spacePoints.column<Experimental::GbtsLayerIndex>("gbtsLayerIndex");
-  std::uint32_t moved = 0;
-  for (auto sp : spacePoints) {
-    if (sp.extra(trackColumn) == 0 && sp.extra(layerColumn) == 1) {
-      const float phi = sp.phi();
-      sp.x() -= kOffTrack * std::sin(phi);
-      sp.y() += kOffTrack * std::cos(phi);
-      sp.r() = std::hypot(sp.x(), sp.y());
-      sp.phi() = std::atan2(sp.y(), sp.x());
-      moved = sp.index();
-    }
-  }
+  const std::uint32_t moved = moveOffTrack(spacePoints, 0, {1}, 1.5f)[0];
 
-  // per track: the seed's space points, and the radius of its fit
   const auto seedsPerTrack = [&](const float maxInnermostChi2) {
-    const SeederSetup setup = makeSeeder(
-        detector, {},
+    return hybridSeedsPerTrack(
+        detector, spacePoints, tracks.size(), layers,
         [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
           selector.maxInnermostChi2 = maxInnermostChi2;
-        },
-        {}, true);
-    const Experimental::TripletGbtsNodes nodes = makeNodes(setup, spacePoints);
-    SeedContainer seeds;
-    seeds.assignSpacePointContainer(spacePoints);
-    std::vector<std::optional<Experimental::GbtsSeedFit>> fits;
-    setup.selector.createSeeds(
-        nodes, chainGraph(nodes, spacePoints, tracks.size(), layers),
-        setup.filter, seeds, &fits);
-    BOOST_REQUIRE_EQUAL(fits.size(), seeds.size());
-    std::vector<std::pair<std::vector<std::uint32_t>, float>> result(
-        tracks.size());
-    std::size_t i = 0;
-    for (const auto& seed : seeds) {
-      const auto indices = seed.spacePointIndices();
-      const std::uint32_t track = spacePoints.at(indices[0]).extra(trackColumn);
-      BOOST_REQUIRE(fits[i].has_value());
-      result.at(track) = {
-          {indices.begin(), indices.end()},
-          static_cast<float>(fits[i]->position.head<2>().norm())};
-      ++i;
-    }
-    return result;
+        });
   };
 
   const auto kept = seedsPerTrack(0.f);
@@ -1263,6 +1282,63 @@ BOOST_AUTO_TEST_CASE(HybridSeedsDropAnInnermostSpacePointOffTheTrack) {
       } else {
         BOOST_CHECK(trimmed[track].first == kept[track].first);
         BOOST_CHECK_EQUAL(trimmed[track].second, kept[track].second);
+      }
+    }
+  }
+}
+
+// Three pixels and four strips per track, the inner two pixels of one track
+// 1 mm off it on the same side, which the search still takes (pixels off on
+// either side lose the strips, found outwards from the pixels' fit):
+// maxInnermostChi2 drops the innermost one, and
+// maxSecondInnermostChi2 the second as well, the seed's fit then at the
+// third pixel. Refitted and recalibrated, the seeds on their tracks keep all
+// their space points, with their fits at the innermost one. The two dropped
+// pixels still make a triplet with the third, which shares only that one
+// with the seed; dropTripletsSharingLonger takes it out, as in the large
+// radius configuration.
+BOOST_AUTO_TEST_CASE(HybridSeedsDropTwoInnermostSpacePointsOffTheTrack) {
+  const ToyDetector detector = pixelStripBarrelDetector();
+  const std::vector<Track> tracks = {
+      promptTrack(0.5f, 0.3f), promptTrack(1.5f, 0.1f),
+      promptTrack(2.5f, -0.2f), promptTrack(-1.f, 0.4f)};
+  const std::vector<std::pair<std::size_t, std::size_t>> layers(tracks.size(),
+                                                                {0, 7});
+
+  SpacePointContainer spacePoints = makeSpacePoints(detector, tracks, 3.f);
+  const std::vector<std::uint32_t> moved =
+      moveOffTrack(spacePoints, 0, {0, 1}, 1.f);
+
+  const auto seedsPerTrack = [&](const float maxSecondInnermostChi2) {
+    return hybridSeedsPerTrack(
+        detector, spacePoints, tracks.size(), layers,
+        [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
+          selector.refitSeeds = true;
+          selector.recalibrateStrips = true;
+          selector.maxInnermostChi2 = 9.f;
+          selector.maxSecondInnermostChi2 = maxSecondInnermostChi2;
+          selector.dropTripletsSharingLonger = true;
+        });
+  };
+
+  const auto once = seedsPerTrack(0.f);
+  const auto twice = seedsPerTrack(9.f);
+  for (std::size_t track = 0; track < tracks.size(); ++track) {
+    BOOST_TEST_CONTEXT("track " << track) {
+      if (track == 0) {
+        BOOST_REQUIRE_EQUAL(once[track].first.size(), 6u);
+        BOOST_CHECK_EQUAL(once[track].first.front(), moved[1]);
+        BOOST_CHECK_CLOSE(once[track].second, 80.f, 1.);
+        BOOST_REQUIRE_EQUAL(twice[track].first.size(), 5u);
+        BOOST_CHECK(std::vector<std::uint32_t>(once[track].first.begin() + 1,
+                                               once[track].first.end()) ==
+                    twice[track].first);
+        BOOST_CHECK_CLOSE(twice[track].second, 120.f, 1.);
+      } else {
+        BOOST_CHECK_EQUAL(once[track].first.size(), 7u);
+        BOOST_CHECK_CLOSE(once[track].second, 40.f, 1.);
+        BOOST_CHECK(twice[track].first == once[track].first);
+        BOOST_CHECK_EQUAL(twice[track].second, once[track].second);
       }
     }
   }

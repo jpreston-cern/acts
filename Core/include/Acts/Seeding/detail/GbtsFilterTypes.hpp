@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace Acts::Experimental::detail {
 
@@ -40,6 +41,38 @@ struct GbtsEdgeFrame final {
   }
 };
 
+/// Directions to calibrate strip nodes with in place of the one the filter
+/// predicts at each, for example those of a fit of the whole path, and their
+/// uncertainty, which the error along the strip then takes
+/// (`GbtsTrackingFilter::Config::useStereoStripError`).
+struct GbtsStripDirections final {
+  /// A strip node and its direction
+  struct Node {
+    /// The strip node
+    SpacePointIndex node{};
+    /// Its direction, of any length and sign
+    std::array<float, 3> direction{};
+  };
+
+  /// The strip nodes calibrated with a direction of their own
+  std::vector<Node> nodes;
+  /// Variance of the directions' azimuth
+  float varPhi{};
+  /// Variance of the directions' cot(theta)
+  float varCotTheta{};
+
+  /// @param node A node
+  /// @return The node's direction, null if it has none
+  const std::array<float, 3>* find(const SpacePointIndex node) const {
+    for (const Node& n : nodes) {
+      if (n.node == node) {
+        return &n.direction;
+      }
+    }
+    return nullptr;
+  }
+};
+
 /// State of the GBTS tracking filter at the current node of a chain.
 struct GbtsEdgeState final {
  public:
@@ -56,12 +89,16 @@ struct GbtsEdgeState final {
   ///        the pair's own direction
   /// @param stripLengthFraction How far along a strip a calibrated crossing
   ///        may land, as a multiple of the strip half-length
+  /// @param directions If not null, the strip nodes it holds are calibrated
+  ///        with its directions, here and in every update of the state; it
+  ///        must outlive the state's updates
   void initialize(SpacePointIndex inner, SpacePointIndex outer,
                   const GbtsNodeView& nodeView,
                   const std::array<float, 3>& initialTransverseVar,
                   const std::array<float, 2>& initialLongitudinalVar,
                   bool calibrateStrips = false,
-                  float stripLengthFraction = 1.1f);
+                  float stripLengthFraction = 1.1f,
+                  const GbtsStripDirections* directions = nullptr);
 
   /// @param edge Head edge of the chain
   /// @param nodeView View of the node positions and layers
@@ -102,6 +139,9 @@ struct GbtsEdgeState final {
   float y{};
   /// Frame of the head edge
   GbtsEdgeFrame edgeFrame{};
+  /// Directions the strip nodes are calibrated with, if not null, see
+  /// `initialize`
+  const GbtsStripDirections* stripDirections{};
 };
 
 }  // namespace Acts::Experimental::detail

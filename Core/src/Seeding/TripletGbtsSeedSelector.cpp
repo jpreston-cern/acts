@@ -752,58 +752,56 @@ TripletGbtsSeedSelector::makeSeedCandidates(
           .pathScore = rs.score};
     }
 
-    // A seed of pixel and strip nodes, 4 or more, whose innermost node does
-    // not fit the others loses it: refitted out-to-in with the chi2 cuts off,
-    // the innermost node is the last one taken, against a fit of all the
-    // others, which is the state at the second node.
+    // A seed of 4 or more nodes is refitted out-to-in over all its nodes, the
+    // chi2 cuts off (`refitSeeds`), its strip nodes recalibrated with that
+    // fit's directions and the seed refitted once more
+    // (`recalibrateStrips`). The last refit also checks a mixed seed's
+    // innermost nodes against a fit of the others (`maxInnermostChi2`,
+    // `maxSecondInnermostChi2`).
     const auto isPixel = [&](const SpacePointIndex n) {
       return nodeView.strip(n) == nullptr;
     };
-    if (m_cfg.maxInnermostChi2 > 0 && withFits && candidate.fit.has_value() &&
-        vN.size() >= 4 && std::ranges::any_of(vN, isPixel) &&
-        !std::ranges::all_of(vN, isPixel)) {
-      using State = detail::GbtsEdgeState;
-      const GbtsTrackingFilter::Config& filterCfg = filter.config();
-      const std::size_t n = vN.size();
-      State refit;
-      refit.initialize(
-          vN[n - 2], vN[n - 1], nodeView, filterCfg.initialVarianceTransverse,
-          filterCfg.initialVarianceLongitudinal, filterCfg.calibrateStrips,
-          filterCfg.maxStripLengthFraction);
-      std::optional<State> atSecond;
-      std::array<float, 2> chi2{};
-      bool ok = true;
-      for (std::size_t k = n - 1; ok && k-- > 0;) {
-        ok = filter.updateWithoutChi2Cuts(nodeView, vN[k], vN[k + 1],
-                                          linkFor(nodeView, vN[k], vN[k + 1]),
-                                          refit, chi2);
-        if (ok && k == 1) {
-          atSecond = refit;
+    const bool mixed =
+        std::ranges::any_of(vN, isPixel) && !std::ranges::all_of(vN, isPixel);
+    const bool trimCheck = m_cfg.maxInnermostChi2 > 0 && mixed;
+    if (withFits && vN.size() >= 4 &&
+        (m_cfg.refitSeeds || m_cfg.recalibrateStrips || trimCheck)) {
+      const Refit plain = refit(nodeView, filter, vN, nullptr);
+      if (m_cfg.refitSeeds && plain.state.has_value()) {
+        candidate.fit = fitOf(*plain.state, rs.score);
+      }
+      const Refit* last = &plain;
+      detail::GbtsStripDirections directions;
+      Refit recalibrated;
+      if (m_cfg.recalibrateStrips && plain.state.has_value() &&
+          !std::ranges::all_of(vN, isPixel)) {
+        directions = stripDirections(nodeView, vN, *plain.state);
+        if (!directions.nodes.empty()) {
+          recalibrated = refit(nodeView, filter, vN, &directions);
+          if (recalibrated.state.has_value()) {
+            candidate.fit = fitOf(*recalibrated.state, rs.score);
+            last = &recalibrated;
+          }
         }
       }
-      if (ok && chi2[0] + chi2[1] > m_cfg.maxInnermostChi2 &&
-          atSecond.has_value() && std::abs(atSecond->transverse[1]) < 1) {
-        const detail::GbtsEdgeFrame& frame = atSecond->edgeFrame;
-        const double sinPhi = atSecond->transverse[1];
-        const double cosPhi = std::sqrt(1 - sinPhi * sinPhi);
-        const double x = atSecond->edgeFrameX;
-        const double y = atSecond->transverse[0];
-        // the direction the state moves in, inwards; the seed points outwards
-        const double directionX =
-            cosPhi * frame.cosAngle - sinPhi * frame.sinAngle;
-        const double directionY =
-            cosPhi * frame.sinAngle + sinPhi * frame.cosAngle;
-        candidate.fit = GbtsSeedFit{
-            .position = Vector3(x * frame.cosAngle - y * frame.sinAngle,
-                                x * frame.sinAngle + y * frame.cosAngle,
-                                atSecond->longitudinal[0]),
-            .phi = std::atan2(-directionY, -directionX),
-            .cotTheta = atSecond->longitudinal[1],
-            .qOverPt = atSecond->transverse[2],
-            .pathScore = candidate.fit->pathScore};
-        vN.erase(vN.begin());
-        // the innermost edge, the one to the dropped node
-        edges.pop_back();
+
+      // the innermost node, against the fit of the others at the second
+      // node, and then the second, if a pixel one, against the fit at the
+      // third
+      if (trimCheck && last->innermostChi2 > m_cfg.maxInnermostChi2 &&
+          last->atSecond.has_value() &&
+          std::abs(last->atSecond->transverse[1]) < 1) {
+        const bool dropSecond =
+            m_cfg.maxSecondInnermostChi2 > 0 && vN.size() >= 5 &&
+            isPixel(vN[1]) && last->secondChi2 > m_cfg.maxSecondInnermostChi2 &&
+            last->atThird.has_value() &&
+            std::abs(last->atThird->transverse[1]) < 1;
+        candidate.fit =
+            fitOf(dropSecond ? *last->atThird : *last->atSecond, rs.score);
+        // the innermost edges, those to the dropped nodes
+        const std::size_t nDropped = dropSecond ? 2 : 1;
+        vN.erase(vN.begin(), vN.begin() + nDropped);
+        edges.resize(edges.size() - nDropped);
       }
     }
 
@@ -818,6 +816,108 @@ TripletGbtsSeedSelector::makeSeedCandidates(
   std::ranges::sort(result.ranking);
 
   return result;
+}
+
+TripletGbtsSeedSelector::Refit TripletGbtsSeedSelector::refit(
+    const detail::GbtsNodeView& nodeView, const GbtsTrackingFilter& filter,
+    std::span<const SpacePointIndex> nodes,
+    const detail::GbtsStripDirections* directions) const {
+  const GbtsTrackingFilter::Config& filterCfg = filter.config();
+  const std::size_t n = nodes.size();
+  detail::GbtsEdgeState state;
+  state.initialize(
+      nodes[n - 2], nodes[n - 1], nodeView, filterCfg.initialVarianceTransverse,
+      filterCfg.initialVarianceLongitudinal, filterCfg.calibrateStrips,
+      filterCfg.maxStripLengthFraction, directions);
+  Refit result;
+  std::array<float, 2> chi2{};
+  for (std::size_t k = n - 1; k-- > 0;) {
+    if (!filter.updateWithoutChi2Cuts(nodeView, nodes[k], nodes[k + 1],
+                                      linkFor(nodeView, nodes[k], nodes[k + 1]),
+                                      state, chi2)) {
+      return result;
+    }
+    if (k == 2) {
+      result.atThird = state;
+    } else if (k == 1) {
+      result.atSecond = state;
+      result.secondChi2 = chi2[0] + chi2[1];
+    } else if (k == 0) {
+      result.innermostChi2 = chi2[0] + chi2[1];
+    }
+  }
+  if (std::abs(state.transverse[1]) < 1) {
+    result.state = state;
+  }
+  return result;
+}
+
+detail::GbtsStripDirections TripletGbtsSeedSelector::stripDirections(
+    const detail::GbtsNodeView& nodeView,
+    std::span<const SpacePointIndex> nodes,
+    const detail::GbtsEdgeState& state) const {
+  // the state at the innermost node, taken out along its circle node by node,
+  // each step bent in the field of its own link, as the filter bends it
+  detail::GbtsStripDirections result;
+  const detail::GbtsEdgeFrame& frame = state.edgeFrame;
+  const double qOverPt = state.transverse[2];
+  const double cotTheta = state.longitudinal[1];
+  double x = state.edgeFrameX;
+  double sinPhi = state.transverse[1];
+  for (std::size_t at = 0; at < nodes.size(); ++at) {
+    if (at > 0) {
+      const detail::GbtsNodeProxy node = nodeView[nodes[at]];
+      const double nodeX = static_cast<double>(node.x()) * frame.cosAngle +
+                           static_cast<double>(node.y()) * frame.sinAngle;
+      const GbtsBinLink& link = linkFor(nodeView, nodes[at - 1], nodes[at]);
+      const double field =
+          link.magneticField[0] - cotTheta * link.magneticField[1];
+      const double sinEnd = sinPhi + qOverPt * field * (nodeX - x);
+      // a circle that turns past the head's normal stops here
+      if (!(std::abs(sinEnd) < 1)) {
+        break;
+      }
+      x = nodeX;
+      sinPhi = sinEnd;
+    }
+    if (nodeView.strip(nodes[at]) != nullptr) {
+      const double cosPhi = std::sqrt(1 - sinPhi * sinPhi);
+      result.nodes.push_back(
+          {.node = nodes[at],
+           .direction = {static_cast<float>(cosPhi * frame.cosAngle -
+                                            sinPhi * frame.sinAngle),
+                         static_cast<float>(cosPhi * frame.sinAngle +
+                                            sinPhi * frame.cosAngle),
+                         static_cast<float>(-cotTheta)}});
+    }
+  }
+  // the uncertainty of the fit's direction at the innermost node
+  const double cos2Phi =
+      std::max(1e-6, 1. - static_cast<double>(state.transverse[1]) *
+                              state.transverse[1]);
+  result.varPhi = static_cast<float>(state.transverseCov[3] / cos2Phi);
+  result.varCotTheta = state.longitudinalCov[2];
+  return result;
+}
+
+GbtsSeedFit TripletGbtsSeedSelector::fitOf(const detail::GbtsEdgeState& state,
+                                           const float pathScore) {
+  const detail::GbtsEdgeFrame& frame = state.edgeFrame;
+  const double sinPhi = state.transverse[1];
+  const double cosPhi = std::sqrt(1 - sinPhi * sinPhi);
+  const double x = state.edgeFrameX;
+  const double y = state.transverse[0];
+  // the direction the state moves in, inwards; the seed points outwards
+  const double directionX = cosPhi * frame.cosAngle - sinPhi * frame.sinAngle;
+  const double directionY = cosPhi * frame.sinAngle + sinPhi * frame.cosAngle;
+  return GbtsSeedFit{
+      .position = Vector3(x * frame.cosAngle - y * frame.sinAngle,
+                          x * frame.sinAngle + y * frame.cosAngle,
+                          state.longitudinal[0]),
+      .phi = std::atan2(-directionY, -directionX),
+      .cotTheta = state.longitudinal[1],
+      .qOverPt = state.transverse[2],
+      .pathScore = pathScore};
 }
 
 void TripletGbtsSeedSelector::writeSeeds(

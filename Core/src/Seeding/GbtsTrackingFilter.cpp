@@ -67,8 +67,10 @@ void detail::GbtsEdgeState::initialize(
     const detail::GbtsNodeView& nodeView,
     const std::array<float, 3>& initialTransverseVar,
     const std::array<float, 2>& initialLongitudinalVar,
-    const bool calibrateStrips, const float stripLengthFraction) {
+    const bool calibrateStrips, const float stripLengthFraction,
+    const GbtsStripDirections* directions) {
   score = 0;
+  stripDirections = directions;
 
   // the state starts at the outer node of the head edge; edgeFrameX points
   // along the edge, inwards
@@ -113,15 +115,25 @@ void detail::GbtsEdgeState::initialize(
                                        innerNode.z()};
     std::array<float, 3> outerPoint = {outerNode.x(), outerNode.y(),
                                        outerNode.z()};
+    std::array<float, 3> innerDirection = {ox + oy * turn, oy - ox * turn, dz};
+    std::array<float, 3> outerDirection = {ox - oy * turn, oy + ox * turn, dz};
+    if (directions != nullptr) {
+      if (const auto* d = directions->find(inner); d != nullptr) {
+        innerDirection = *d;
+      }
+      if (const auto* d = directions->find(outer); d != nullptr) {
+        outerDirection = *d;
+      }
+    }
     std::array<float, 3> point{};
-    if (innerStrip != nullptr && Acts::detail::calibrateOuterStripSpacePoint(
-                                     {ox + oy * turn, oy - ox * turn, dz},
-                                     *innerStrip, point, stripLengthFraction)) {
+    if (innerStrip != nullptr &&
+        Acts::detail::calibrateOuterStripSpacePoint(
+            innerDirection, *innerStrip, point, stripLengthFraction)) {
       innerPoint = point;
     }
-    if (outerStrip != nullptr && Acts::detail::calibrateOuterStripSpacePoint(
-                                     {ox - oy * turn, oy + ox * turn, dz},
-                                     *outerStrip, point, stripLengthFraction)) {
+    if (outerStrip != nullptr &&
+        Acts::detail::calibrateOuterStripSpacePoint(
+            outerDirection, *outerStrip, point, stripLengthFraction)) {
       outerPoint = point;
     }
     // the longitudinal state from the calibrated ends; the transverse one
@@ -217,24 +229,38 @@ bool GbtsTrackingFilter::updateImpl(const detail::GbtsNodeView& nodeView,
   bool stereoStripError = false;
   float alongDPhi = 0;
   float alongDCot = 0;
+  // the node calibrated with a direction of the state's `stripDirections`
+  bool ownDirection = false;
 
   // A strip node goes where the path's direction crosses its strips: the
   // direction predicted at the node, in the frame of the head edge, and
-  // cot(theta). The calibration does not depend on the direction's sign.
+  // cot(theta), or the node's own direction if the state has one for it. The
+  // calibration does not depend on the direction's sign.
   if (m_cfg.calibrateStrips) {
     if (const auto* strip = nodeView.strip(newNode); strip != nullptr) {
+      const std::array<float, 3>* own =
+          state.stripDirections != nullptr
+              ? state.stripDirections->find(newNode)
+              : nullptr;
       const float storedStep =
           state.edgeFrame.transformToEdgeFrame(nodeX, nodeY)[0] -
           state.edgeFrameX;
       const float sinPhi =
           sinPhiStart + state.transverse[2] * stepField * storedStep;
-      if (std::abs(sinPhi) < 1) {
-        const auto [directionX, directionY] = state.edgeFrame.transformToGlobal(
-            std::sqrt(1 - sinPhi * sinPhi), sinPhi);
+      if (own != nullptr || std::abs(sinPhi) < 1) {
+        std::array<float, 3> direction{};
+        if (own != nullptr) {
+          direction = *own;
+          ownDirection = true;
+        } else {
+          const auto [directionX, directionY] =
+              state.edgeFrame.transformToGlobal(std::sqrt(1 - sinPhi * sinPhi),
+                                                sinPhi);
+          direction = {directionX, directionY, -state.longitudinal[1]};
+        }
         std::array<float, 3> point{};
         if (Acts::detail::calibrateOuterStripSpacePoint(
-                {directionX, directionY, -state.longitudinal[1]}, *strip, point,
-                m_cfg.maxStripLengthFraction)) {
+                direction, *strip, point, m_cfg.maxStripLengthFraction)) {
           nodeX = point[0];
           nodeY = point[1];
           nodeZ = point[2];
@@ -246,18 +272,19 @@ bool GbtsTrackingFilter::updateImpl(const detail::GbtsNodeView& nodeView,
             const std::array<float, 3>& a =
                 strip->innerToOuterSeparationCrossInnerHalfVector;
             const std::array<float, 3>& b = strip->innerCrossOuterHalfVector;
-            const float dDotB = directionX * b[0] + directionY * b[1] -
-                                state.longitudinal[1] * b[2];
+            const float dDotB =
+                direction[0] * b[0] + direction[1] * b[1] + direction[2] * b[2];
             if (dDotB != 0) {
-              const float along = (directionX * a[0] + directionY * a[1] -
-                                   state.longitudinal[1] * a[2]) /
+              const float along = (direction[0] * a[0] + direction[1] * a[1] +
+                                   direction[2] * a[2]) /
                                   dDotB;
               const std::array<float, 3> gradient = {
                   (a[0] - along * b[0]) / dDotB, (a[1] - along * b[1]) / dDotB,
                   (a[2] - along * b[2]) / dDotB};
-              // d(direction)/d(phi) = (-dy, dx, 0); the calibration's
-              // direction has -cot(theta) as its z
-              alongDPhi = -directionY * gradient[0] + directionX * gradient[1];
+              // d(direction)/d(phi) = (-dy, dx, 0); the direction's z is
+              // -cot(theta)
+              alongDPhi =
+                  -direction[1] * gradient[0] + direction[0] * gradient[1];
               alongDCot = -gradient[2];
               stereoStripError = true;
             }
@@ -353,13 +380,19 @@ bool GbtsTrackingFilter::updateImpl(const detail::GbtsNodeView& nodeView,
       const float intrinsic = std::numbers::sqrt2_v<float> *
                               m_cfg.sigmaTransverseStrip * halfLength /
                               crossNorm;
-      // the predicted direction: var(phi) = var(sin(phi)) / cos^2(phi)
-      const float varPhi =
-          predictedTransverseCov[3] / std::max(1e-6f, cosPhiEnd * cosPhiEnd);
-      alongSigma = std::min(
-          invSqrt3,
-          std::sqrt(intrinsic * intrinsic + alongDPhi * alongDPhi * varPhi +
-                    alongDCot * alongDCot * predictedLongitudinalCov[2]));
+      // the predicted direction's uncertainty, var(phi) = var(sin(phi)) /
+      // cos^2(phi), or that of the node's own direction
+      const float varPhi = ownDirection
+                               ? state.stripDirections->varPhi
+                               : predictedTransverseCov[3] /
+                                     std::max(1e-6f, cosPhiEnd * cosPhiEnd);
+      const float varCotTheta = ownDirection
+                                    ? state.stripDirections->varCotTheta
+                                    : predictedLongitudinalCov[2];
+      alongSigma =
+          std::min(invSqrt3, std::sqrt(intrinsic * intrinsic +
+                                       alongDPhi * alongDPhi * varPhi +
+                                       alongDCot * alongDCot * varCotTheta));
     }
     sigmaZ = (layerType == GbtsLayerType::Barrel
                   ? std::abs(halfStrip[2])

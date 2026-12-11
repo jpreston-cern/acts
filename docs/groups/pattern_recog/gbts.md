@@ -388,12 +388,17 @@ at their innermost strip edge. These options of
 | Option of `TripletGbtsSeedSelector::Config` | Effect |
 | --- | --- |
 | `mixedMinStrips`, `mixedFewPixels` | a path with both pixel and strip space points but fewer than `mixedFewPixels` pixel ones needs at least `mixedMinStrips` strip ones |
-| `maxInnermostChi2` | a seed of pixel and strip space points, 4 or more, refitted out-to-in, loses its innermost space point if that does not fit the others, the fit of the others becoming the seed's |
+| `refitSeeds` | a seed of 4 or more space points is refitted out-to-in over all its space points, the chi2 cuts off, and takes that fit at its innermost space point |
+| `recalibrateStrips` | its strip space points are calibrated once more with the refit's direction at each, and the seed refitted with them; the along-strip errors take that direction's uncertainty |
+| `maxInnermostChi2` | a seed of pixel and strip space points, 4 or more, loses its innermost space point if that does not fit the others in the last refit, the fit of the others becoming the seed's |
+| `maxSecondInnermostChi2` | such a seed of 5 or more then loses its next space point too, if a pixel one that does not fit the others further out |
 | `linkGeometry` | step the filter with the field and radiation lengths of the geometry's bin link between each step's two eta bins, as the prompt graph's edges are, instead of `magneticField` and `radLen` for every step |
 
 The filter's own `calibrateStrips` places each strip space point where the
 path's fitted direction crosses its strips, at the path's start and at every
-update, in either direction.
+update, in either direction; a state started with
+`detail::GbtsStripDirections` calibrates the strip nodes it holds with their
+own directions instead.
 
 ## Configuration {#gbts-configuration}
 
