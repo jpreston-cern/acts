@@ -32,18 +32,13 @@ struct TripletGbtsEdge final {
   /// Constructor
   /// @param n1_ Inner node index
   /// @param n2_ Outer node index
-  /// @param expEta_ exp(eta) of the edge, the first fit parameter
-  TripletGbtsEdge(SpacePointIndex n1_, SpacePointIndex n2_, float expEta_)
-      : n1{n1_}, n2{n2_}, expEta(expEta_) {}
+  TripletGbtsEdge(SpacePointIndex n1_, SpacePointIndex n2_)
+      : n1{n1_}, n2{n2_} {}
 
   /// Inner node of the edge
   SpacePointIndex n1{kSpacePointIndexInvalid};
   /// Outer node of the edge
   SpacePointIndex n2{kSpacePointIndexInvalid};
-
-  /// exp(eta) of the doublet, from the chord between its two nodes. All a
-  /// triplet graph's edge knows about itself before a triplet fit.
-  float expEta{};
 };
 //! [triplet edge]
 

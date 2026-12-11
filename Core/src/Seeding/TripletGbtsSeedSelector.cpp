@@ -151,13 +151,12 @@ void TripletGbtsSeedSelector::createSeeds(
 
   markClonesPairwise(nNodes, candidates);
 
-  // after the clone removal, in which such a seed still takes part; a split
-  // seed is written as its halves regardless
+  // after the clone removal, in which such a seed still takes part
   std::uint32_t nBelowTripletQuality = 0;
   if (!below.empty()) {
     for (const auto& [quality, index] : candidates.ranking) {
       SeedCandidate& seed = candidates.candidates[index];
-      if (!seed.rejected && below[index] && !seed.forSeedSplitting) {
+      if (!seed.rejected && below[index]) {
         seed.rejected = true;
         ++nBelowTripletQuality;
       }
@@ -670,9 +669,6 @@ TripletGbtsSeedSelector::makeSeedCandidates(
 
   // Turn every fitted path into a seed candidate.
   for (auto& [rs, edges] : paths) {
-    const detail::TripletGbtsEdge& head = graph.edgeStorage[edges.front()];
-    const float seedAbsEta = std::abs(-std::log(head.expEta));
-
     std::vector<SpacePointIndex> vN;
     vN.reserve(edges.size() + 1);
     vN.push_back(graph.edgeStorage[edges.back()].n1);
@@ -685,56 +681,10 @@ TripletGbtsSeedSelector::makeSeedCandidates(
       continue;
     }
 
-    const auto origSeedSize = static_cast<std::uint32_t>(vN.size());
-
-    const float origSeedQuality = -rs.score / origSeedSize;
-
-    bool seedSplitFlag = (seedAbsEta < m_cfg.maxSeedSplitEta) &&
-                         (origSeedSize >= m_cfg.minSplitSeedSize) &&
-                         (origSeedSize <= m_cfg.maxSplitSeedSize);
-
-    // split the seed by dropping space points, unless its triplets agree
-    if (seedSplitFlag) {
-      // the original seed and its two "drop-outs"
-      std::array<std::array<SpacePointIndex, 3>, 3> triplets{};
-      std::array<float, 3> invRads{};
-
-      triplets[0] = {vN[0], vN[origSeedSize / 2], vN[origSeedSize - 1]};
-
-      // all but the first one
-      const std::vector<SpacePointIndex> dropOut1(vN.begin() + 1, vN.end());
-      triplets[1] = {dropOut1[0], dropOut1[(origSeedSize - 1) / 2],
-                     dropOut1[origSeedSize - 2]};
-
-      // all but the middle one
-      std::vector<SpacePointIndex> dropOut2;
-      dropOut2.reserve(origSeedSize - 1);
-      for (std::uint32_t k = 0; k < origSeedSize; k++) {
-        if (k != origSeedSize / 2) {
-          dropOut2.emplace_back(vN[k]);
-        }
-      }
-      triplets[2] = {dropOut2[0], dropOut2[(origSeedSize - 1) / 2],
-                     dropOut2[origSeedSize - 2]};
-
-      for (std::uint32_t k = 0; k < invRads.size(); k++) {
-        invRads[k] = estimateCurvature(nodeView, triplets[k]);
-      }
-
-      const std::array<float, 3> diffs = {std::abs(invRads[1] - invRads[0]),
-                                          std::abs(invRads[2] - invRads[0]),
-                                          std::abs(invRads[2] - invRads[1])};
-
-      if (diffs[0] < m_cfg.maxInvRadDiff && diffs[1] < m_cfg.maxInvRadDiff &&
-          diffs[2] < m_cfg.maxInvRadDiff) {
-        seedSplitFlag = false;
-      }
-    }
+    const float seedQuality = -rs.score / static_cast<float>(vN.size());
 
     SeedCandidate& candidate = vSeedCandidates.emplace_back();
-    candidate.quality = origSeedQuality;
-    candidate.cotTheta = rs.longitudinal[1];
-    candidate.forSeedSplitting = seedSplitFlag;
+    candidate.quality = seedQuality;
 
     // The filter state is a circle in the frame of the chain's head edge,
     // x' along it (inwards), and z linear in the transverse arc length, taken
@@ -854,14 +804,13 @@ TripletGbtsSeedSelector::makeSeedCandidates(
         vN.erase(vN.begin());
         // the innermost edge, the one to the dropped node
         edges.pop_back();
-        candidate.forSeedSplitting = false;
       }
     }
 
     candidate.nodes = std::move(vN);
     candidate.edges = std::move(edges);
 
-    result.ranking.emplace_back(origSeedQuality, seedCounter);
+    result.ranking.emplace_back(seedQuality, seedCounter);
 
     ++seedCounter;
   }
@@ -869,42 +818,6 @@ TripletGbtsSeedSelector::makeSeedCandidates(
   std::ranges::sort(result.ranking);
 
   return result;
-}
-
-float TripletGbtsSeedSelector::estimateCurvature(
-    const detail::GbtsNodeView& nodeView,
-    const std::array<SpacePointIndex, 3>& nodes) const {
-  // conformal mapping with the center at the last space point
-  std::array<float, 2> u{};
-  std::array<float, 2> v{};
-
-  const detail::GbtsNodeProxy n0 = nodeView[nodes[2]];
-  const float x0 = n0.x();
-  const float y0 = n0.y();
-  const float r0 = n0.r();
-  const float cosA = x0 / r0;
-  const float sinA = y0 / r0;
-
-  for (std::uint32_t k = 0; k < 2; k++) {
-    const detail::GbtsNodeProxy nk = nodeView[nodes[k]];
-    const float dx = nk.x() - x0;
-    const float dy = nk.y() - y0;
-    const float r2Inv = 1.0 / (dx * dx + dy * dy);
-    const float xn = dx * cosA + dy * sinA;
-    const float yn = -dx * sinA + dy * cosA;
-    u[k] = xn * r2Inv;
-    v[k] = yn * r2Inv;
-  }
-
-  const float du = u[0] - u[1];
-  if (du == 0.0) {
-    return 0.0;
-  }
-  const float A = (v[0] - v[1]) / du;
-  const float B = v[1] - A * u[1];
-
-  // curvature in units of 1/mm
-  return B / std::sqrt(1 + A * A);
 }
 
 void TripletGbtsSeedSelector::writeSeeds(
@@ -931,29 +844,11 @@ void TripletGbtsSeedSelector::writeSeeds(
       continue;
     }
 
-    const auto& vN = seed.nodes;
-
-    if (!seed.forSeedSplitting) {
-      spacePoints.clear();
-      for (const SpacePointIndex node : vN) {
-        spacePoints.push_back(spacePointIndices[node]);
-      }
-      write(seed.quality, seed.fit);
-      continue;
+    spacePoints.clear();
+    for (const SpacePointIndex node : seed.nodes) {
+      spacePoints.push_back(spacePointIndices[node]);
     }
-
-    // seed split into "drop-out" seeds: without the first and without the
-    // middle space point
-    const auto seedSize = static_cast<std::uint32_t>(vN.size());
-    for (const std::size_t skipIdx : {std::size_t{0}, seedSize / 2ul}) {
-      spacePoints.clear();
-      for (std::uint32_t k = 0; k < seedSize; k++) {
-        if (k != skipIdx) {
-          spacePoints.push_back(spacePointIndices[vN[k]]);
-        }
-      }
-      write(seed.quality, std::nullopt);
-    }
+    write(seed.quality, seed.fit);
   }
 }
 

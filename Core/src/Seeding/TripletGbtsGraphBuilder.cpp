@@ -381,11 +381,7 @@ detail::TripletGbtsGraph TripletGbtsGraphBuilder::buildTheGraph(
   };
   const auto makeEdge = [&](const std::uint32_t inner,
                             const std::uint32_t outer) {
-    const auto& p1 = nodeView.positions[inner];
-    const auto& p2 = nodeView.positions[outer];
-    const float dr = p2.r - p1.r;
-    const float tau = dr != 0.0f ? (p2.z - p1.z) / dr : 0.0f;
-    edges.emplace_back(inner, outer, std::hypot(1.0f, tau) - tau);
+    edges.emplace_back(inner, outer);
   };
 
   // the layer pairs of the connection table, outer layer first

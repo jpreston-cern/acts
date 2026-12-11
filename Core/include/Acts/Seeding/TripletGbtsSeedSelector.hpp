@@ -78,20 +78,6 @@ class TripletGbtsSeedSelector {
     /// (`createSeeds` with `outputFits`). 0 off.
     float maxInnermostChi2 = 0.f;
 
-    // Seed splitting: a candidate of `minSplitSeedSize` to `maxSplitSeedSize`
-    // space points below `maxSeedSplitEta` whose triplets disagree in
-    // curvature by `maxInvRadDiff` or more is written as two seeds, without
-    // its first and without its middle space point.
-
-    /// See above; 0 switches the splitting off.
-    float maxSeedSplitEta = 0.6;
-    /// See above.
-    std::uint32_t minSplitSeedSize = 4;
-    /// See above.
-    std::uint32_t maxSplitSeedSize = 5;
-    /// See above.
-    float maxInvRadDiff = 0.7e-2 / UnitConstants::m;
-
     /// A candidate is a clone when a single better candidate that was kept
     /// holds more than this fraction of its space points. Unlike the GBTS
     /// clone removal, better candidates between them do not count: in the
@@ -168,10 +154,6 @@ class TripletGbtsSeedSelector {
     std::vector<std::uint32_t> edges;
     /// Minus the filter's score per space point: lower is better.
     float quality{};
-    /// cot(theta) of the fit.
-    float cotTheta{};
-    /// Written as two seeds, see `maxSeedSplitEta`.
-    bool forSeedSplitting{};
     /// Not written.
     bool rejected{};
     /// The fit, at the innermost node, if asked for.
@@ -223,10 +205,6 @@ class TripletGbtsSeedSelector {
                                     const GbtsTrackingFilter& filter,
                                     std::vector<FittedPath> paths,
                                     bool withFits) const;
-
-  /// The curvature of the circle through three nodes.
-  float estimateCurvature(const detail::GbtsNodeView& nodeView,
-                          const std::array<SpacePointIndex, 3>& nodes) const;
 
   /// Reject the three space point candidates beyond
   /// `maxTripletsPerMiddleNode` on their middle node, and take them out of

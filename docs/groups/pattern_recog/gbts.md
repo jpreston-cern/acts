@@ -359,7 +359,7 @@ steering, on the same @ref Acts::Experimental::GbtsTrackingFilter. Its
 `TripletGbtsSeedSelector::Config` carries the options it needs: those it shares
 with `GraphBasedTrackSeeder::Config` (`maxChainLength`, `hitShareThreshold`),
 and its own one `minSeedLevel` for the whole graph (2 for three space point
-seeds), and the splitting of long seeds. The selection of the seed candidates is the
+seeds). The selection of the seed candidates is the
 triplet graph's own: at most a few three space
 point candidates per middle space point, those closest to the interaction
 region, then a clone removal that calls a candidate a clone only against a

@@ -768,12 +768,8 @@ Experimental::detail::TripletGbtsGraph chainGraph(
       return nodeView[node].r();
     });
     for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
-      const auto inner = nodeView[chain[i]];
-      const auto outer = nodeView[chain[i + 1]];
-      const float tau = (outer.z() - inner.z()) / (outer.r() - inner.r());
       const auto edge = static_cast<std::uint32_t>(graph.edgeStorage.size());
-      graph.edgeStorage.emplace_back(chain[i], chain[i + 1],
-                                     std::hypot(1.f, tau) - tau);
+      graph.edgeStorage.emplace_back(chain[i], chain[i + 1]);
       if (i > 0) {
         links.emplace_back(edge, edge - 1);
       }
@@ -1009,8 +1005,6 @@ BOOST_AUTO_TEST_CASE(TripletCapPerMiddleNodeKeepsEveryTrackWhole) {
         makeSeeder(detector, {},
                    [cap](Experimental::TripletGbtsSeedSelector::Config& sel) {
                      sel.maxTripletsPerMiddleNode = cap;
-                     // a split seed's halves are triplets the cap never saw
-                     sel.maxSeedSplitEta = 0.f;
                    }),
         spacePoints, tracks);
 
