@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <limits>
 #include <numbers>
-#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -28,13 +27,12 @@ namespace Acts::Experimental {
 
 namespace {
 
-/// |d0| and |z0| of the helix through three nodes, inside out: the circle
-/// through all three in the transverse plane, and the straight line through
-/// them in z against the transverse path length from the point of closest
-/// approach to the beamline.
-std::array<float, 2> tripletImpact(
-    const detail::GbtsNodeView& nodeView,
-    const std::array<SpacePointIndex, 3>& nodes) {
+/// |z0| of the helix through three nodes, inside out: the circle through all
+/// three in the transverse plane, and the straight line through them in z
+/// against the transverse path length from the point of closest approach to
+/// the beamline.
+float tripletZ0(const detail::GbtsNodeView& nodeView,
+                const std::array<SpacePointIndex, 3>& nodes) {
   std::array<std::array<float, 3>, 3> p{};
   for (std::size_t k = 0; k < 3; ++k) {
     const detail::GbtsNodeProxy node = nodeView[nodes[k]];
@@ -48,7 +46,6 @@ std::array<float, 2> tripletImpact(
   const float l01 = std::hypot(p[1][0] - p[0][0], p[1][1] - p[0][1]);
   const float l12 = std::hypot(p[2][0] - p[1][0], p[2][1] - p[1][1]);
 
-  float d0 = 0.f;
   std::array<float, 3> s{};
   if (std::abs(area2) <= 1e-6f * l01 * l12) {
     // a straight line, through the outer two ends
@@ -56,12 +53,10 @@ std::array<float, 2> tripletImpact(
     const float dy = p[2][1] - p[0][1];
     const float length = std::hypot(dx, dy);
     if (length == 0.f) {
-      return {std::numeric_limits<float>::max(),
-              std::numeric_limits<float>::max()};
+      return std::numeric_limits<float>::max();
     }
     const float ux = dx / length;
     const float uy = dy / length;
-    d0 = std::abs(p[0][0] * uy - p[0][1] * ux);
     for (std::size_t k = 0; k < 3; ++k) {
       s[k] = p[k][0] * ux + p[k][1] * uy;
     }
@@ -79,7 +74,6 @@ std::array<float, 2> tripletImpact(
          r2[2] * (p[1][0] - p[0][0])) /
         area2;
     const float radius = std::hypot(p[0][0] - cx, p[0][1] - cy);
-    d0 = std::abs(std::hypot(cx, cy) - radius);
     // the point of closest approach lies on the line from the centre through
     // the beamline
     const float phi0 = std::atan2(-cy, -cx);
@@ -103,7 +97,7 @@ std::array<float, 2> tripletImpact(
     sxz += (s[k] - sMean) * (p[k][2] - zMean);
   }
   const float tau = sxx > 0.f ? sxz / sxx : 0.f;
-  return {d0, std::abs(zMean - tau * sMean)};
+  return std::abs(zMean - tau * sMean);
 }
 
 }  // namespace
@@ -155,11 +149,7 @@ void TripletGbtsSeedSelector::createSeeds(
     capTripletsPerMiddleNode(nodeView, nNodes, candidates);
   }
 
-  if (m_cfg.pairwiseCloneRemoval) {
-    markClonesPairwise(nNodes, candidates);
-  } else {
-    removeClones(candidates, nNodes);
-  }
+  markClonesPairwise(nNodes, candidates);
 
   // after the clone removal, in which such a seed still takes part; a split
   // seed is written as its halves regardless
@@ -184,60 +174,35 @@ void TripletGbtsSeedSelector::createSeeds(
 std::vector<bool> TripletGbtsSeedSelector::belowTripletQuality(
     const detail::GbtsNodeView& nodeView, const detail::TripletGbtsGraph& graph,
     const SeedCandidates& candidates) const {
-  const bool applyTripletQuality =
-      !graph.linkQuality.empty() &&
-      (m_cfg.minTripletQuality > std::numeric_limits<float>::lowest() ||
-       !m_cfg.tripletQualityLeverEdges.empty() ||
-       m_cfg.minMeanTripletQualityForward >
-           std::numeric_limits<float>::lowest());
-  if (!applyTripletQuality) {
+  const std::vector<float>& leverEdges = m_cfg.tripletQualityLeverEdges;
+  if (graph.linkQuality.empty() || leverEdges.empty()) {
     return {};
   }
-
-  // the minimum quality of a seed of three space points, from its lever arm if
-  // there is a table
-  const auto minTripletQuality = [&](const std::vector<SpacePointIndex>& vN) {
-    const std::vector<float>& edges = m_cfg.tripletQualityLeverEdges;
-    if (edges.empty()) {
-      return m_cfg.minTripletQuality;
-    }
-    const float lever = nodeView[vN.back()].r() - nodeView[vN.front()].r();
-    const auto it = std::ranges::upper_bound(edges, lever);
-    if (it == edges.begin() || it == edges.end()) {
-      return std::numeric_limits<float>::lowest();
-    }
-    return m_cfg.minTripletQualityPerLever[static_cast<std::size_t>(
-        it - edges.begin() - 1)];
-  };
 
   std::vector<bool> below(candidates.candidates.size(), false);
   for (std::size_t c = 0; c < candidates.candidates.size(); ++c) {
     const SeedCandidate& seed = candidates.candidates[c];
-    const std::vector<std::uint32_t>& edges = seed.edges;
-    // the mean quality of the path's links that carry one, taken inner link
-    // first
-    float sum = 0.f;
-    std::uint32_t n = 0;
-    for (std::size_t i = edges.size() - 1; i >= 1; --i) {
-      const std::uint32_t outer = edges[i - 1];
-      const auto inners = graph.innerNeighbours(outer);
-      const auto it = std::ranges::find(inners, edges[i]);
-      const float q =
-          graph.linkQuality[graph.neighbourOffsets[outer] +
-                            static_cast<std::uint32_t>(it - inners.begin())];
-      if (!std::isnan(q)) {
-        sum += q;
-        ++n;
-      }
+    if (seed.nodes.size() != 3) {
+      continue;
     }
-    if (n > 0) {
-      const float mean = sum / static_cast<float>(n);
-      below[c] = seed.nodes.size() == 3
-                     ? mean < minTripletQuality(seed.nodes)
-                     : std::abs(std::asinh(seed.cotTheta)) >=
-                               m_cfg.tripletQualityForwardMinAbsEta &&
-                           mean < m_cfg.minMeanTripletQualityForward;
+    // the minimum quality of the bin of its lever arm, none outside the edges
+    const float lever =
+        nodeView[seed.nodes.back()].r() - nodeView[seed.nodes.front()].r();
+    const auto bin = std::ranges::upper_bound(leverEdges, lever);
+    if (bin == leverEdges.begin() || bin == leverEdges.end()) {
+      continue;
     }
+    // the quality of the seed's one link, from its outer edge to its inner
+    // one, if it carries one
+    const std::uint32_t outer = seed.edges[0];
+    const auto inners = graph.innerNeighbours(outer);
+    const auto it = std::ranges::find(inners, seed.edges[1]);
+    const float q =
+        graph.linkQuality[graph.neighbourOffsets[outer] +
+                          static_cast<std::uint32_t>(it - inners.begin())];
+    below[c] = !std::isnan(q) &&
+               q < m_cfg.minTripletQualityPerLever[static_cast<std::size_t>(
+                       bin - leverEdges.begin() - 1)];
   }
   return below;
 }
@@ -254,10 +219,8 @@ void TripletGbtsSeedSelector::capTripletsPerMiddleNode(
     if (nodes.size() != 3) {
       continue;
     }
-    const auto [d0, z0] =
-        tripletImpact(nodeView, {nodes[0], nodes[1], nodes[2]});
-    triplets.emplace_back(
-        m_cfg.tripletD0Weight * d0 + m_cfg.tripletZ0Weight * z0, index);
+    triplets.emplace_back(tripletZ0(nodeView, {nodes[0], nodes[1], nodes[2]}),
+                          index);
   }
   std::ranges::sort(triplets);
 
@@ -290,13 +253,13 @@ void TripletGbtsSeedSelector::markClonesPairwise(
 
   // the kept candidates sharing a node with the current one, and how many
   std::vector<std::pair<std::uint32_t, std::uint32_t>> shared;
+  const bool dropSharingLonger = m_cfg.dropTripletsSharingLonger;
 
   for (const auto& args : vArgSort) {
     SeedCandidate& seed = vSeedCandidates[args.second];
     const auto nTotal = static_cast<std::uint32_t>(seed.nodes.size());
 
     shared.clear();
-    std::uint32_t nTaken = 0;
     for (const SpacePointIndex node : seed.nodes) {
       for (std::uint32_t l = firstOwner[node]; l != kNone; l = nextOwner[l]) {
         const auto it = std::ranges::find(
@@ -306,9 +269,6 @@ void TripletGbtsSeedSelector::markClonesPairwise(
         } else {
           ++it->second;
         }
-      }
-      if (firstOwner[node] != kNone) {
-        ++nTaken;
       }
     }
 
@@ -320,10 +280,8 @@ void TripletGbtsSeedSelector::markClonesPairwise(
           sharesWithLonger || vSeedCandidates[other].nodes.size() >= 4;
     }
 
-    const bool isTriplet = nTotal == 3;
     if (maxShared > m_cfg.hitShareThreshold * nTotal ||
-        (m_cfg.dropFullyTakenTriplets && isTriplet && nTaken == nTotal) ||
-        (m_cfg.dropTripletsSharingLonger && isTriplet && sharesWithLonger)) {
+        (dropSharingLonger && nTotal == 3 && sharesWithLonger)) {
       seed.rejected = true;
       continue;
     }
@@ -363,32 +321,28 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
   }
 
   const ChainLevels levels = chainLevels(graph);
-  const std::vector<std::uint32_t>& linkedEdges = levels.linkedEdges;
   const std::vector<std::uint32_t>& level = levels.level;
   const std::vector<std::uint32_t>& edgesToRoot = levels.edgesToRoot;
 
-  // The same over chains of strips alone, which the strip-only search of
-  // `pixelsInwardStripsOutward` follows: it does not step into an edge ending
-  // on a pixel, so such an edge further in, of the particle or not, must not
-  // keep a strip chain from ending at its innermost strip edge.
-  std::vector<std::uint32_t> stripEdgesToRoot(
-      m_cfg.pixelsInwardStripsOutward ? nEdges : 0, 0);
-  if (!stripEdgesToRoot.empty()) {
-    for (std::uint32_t e = nEdges; e-- > 0;) {
-      if (level[e] > maxLength || stripEnds[e] != kStripStrip) {
-        continue;
-      }
-      const std::uint32_t nextLevel = level[e] + 1;
-      std::uint32_t length = 1;
-      if (nextLevel <= maxLength) {
-        for (const std::uint32_t inner : graph.innerNeighbours(e)) {
-          if (level[inner] == nextLevel && stripEnds[inner] == kStripStrip) {
-            length = std::max(length, stripEdgesToRoot[inner] + 1);
-          }
+  // The same over chains of strips alone, which the strip-only search
+  // follows: it does not step into an edge ending on a pixel, so such an edge
+  // further in, of the particle or not, must not keep a strip chain from
+  // ending at its innermost strip edge.
+  std::vector<std::uint32_t> stripEdgesToRoot(nEdges, 0);
+  for (std::uint32_t e = nEdges; e-- > 0;) {
+    if (level[e] > maxLength || stripEnds[e] != kStripStrip) {
+      continue;
+    }
+    const std::uint32_t nextLevel = level[e] + 1;
+    std::uint32_t length = 1;
+    if (nextLevel <= maxLength) {
+      for (const std::uint32_t inner : graph.innerNeighbours(e)) {
+        if (level[inner] == nextLevel && stripEnds[inner] == kStripStrip) {
+          length = std::max(length, stripEdgesToRoot[inner] + 1);
         }
       }
-      stripEdgesToRoot[e] = length;
     }
+    stripEdgesToRoot[e] = length;
   }
 
   // A mixed path on few pixels with too few strips: see `mixedMinStrips`
@@ -398,38 +352,17 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
            nPixels < m_cfg.mixedFewPixels && nStrips < m_cfg.mixedMinStrips;
   };
 
-  // the q/pT cut on a complete path
-  const auto postFitQOverPtCut = [&](const State& state) {
-    return m_cfg.postFitQOverPtFactor > 0 &&
-           std::abs(state.transverse[2]) * m_cfg.postFitQOverPtFactor >
-               filter.maxQOverPt();
-  };
-
-  // From every edge, search all paths inwards to a root, fitting on the way.
-  // The complete path with the best score per space point is the candidate
-  // of the edge.
-  std::vector<FittedPath> candidates;
+  // The search of all paths from an edge inwards to a root, fitting on the
+  // way: the complete path with the best score per space point, of at least
+  // `minLength` edges, is the edge's.
+  const std::uint32_t minSeedLength = m_cfg.minSeedLevel;
   std::uint32_t minLength = 0;
   std::vector<std::uint32_t> path;
   std::vector<std::uint32_t> bestPath;
   float bestQuality = 0;
   State bestState;
-  // with `pixelsInwardStripsOutward`, the strip chains do not enter the pixels
+  // the strip chains do not enter the pixels
   bool stripsOnlyInward = false;
-
-  // the path from the head inwards, `path`, against `mixedMinStrips`
-  const auto pathTooFewStrips = [&]() {
-    if (m_cfg.mixedMinStrips == 0) {
-      return false;
-    }
-    std::uint32_t nStrips = 0;
-    for (const std::uint32_t e : path) {
-      nStrips += (stripEnds[e] & kOuterStrip) != 0 ? 1 : 0;
-    }
-    nStrips += (stripEnds[path.back()] & kInnerStrip) != 0 ? 1 : 0;
-    const auto nPixels = static_cast<std::uint32_t>(path.size()) + 1 - nStrips;
-    return tooFewStrips(nPixels, nStrips);
-  };
 
   const auto search = [&](const auto& self, const std::uint32_t e,
                           const State& state) -> void {
@@ -441,10 +374,10 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
     const std::vector<std::uint32_t>& toRoot =
         stripsOnlyInward ? stripEdgesToRoot : edgesToRoot;
     if (toRoot[e] == 1) {
-      // a root completes the chain
+      // a root completes the chain; a path of pixels or of strips alone, to
+      // which `mixedMinStrips` does not apply
       const float quality = -state.score / static_cast<float>(path.size() + 1);
-      if (!postFitQOverPtCut(state) && path.size() >= minLength &&
-          quality < bestQuality && !pathTooFewStrips()) {
+      if (path.size() >= minLength && quality < bestQuality) {
         bestQuality = quality;
         bestState = state;
         bestPath = path;
@@ -494,215 +427,174 @@ TripletGbtsSeedSelector::findPaths(const detail::GbtsNodeView& nodeView,
                          linkFor(nodeView, head.n1, head.n2), state);
   };
 
-  if (m_cfg.pixelsInwardStripsOutward && !nodeView.stripIndex.empty()) {
-    // The links from an edge to the edges further out that end on a strip,
-    // the ones the strip pickup follows: the same links as the inward search,
-    // the other way, with the inner neighbours inverted.
-    std::vector<std::uint32_t> outOffset(nEdges + 1, 0);
-    const auto isLink = [&](const std::uint32_t e, const std::uint32_t inner) {
-      return level[inner] <= maxLength && level[inner] == level[e] + 1;
-    };
-    for (std::uint32_t e = 0; e < nEdges; ++e) {
-      if ((stripEnds[e] & kOuterStrip) == 0) {
-        continue;
-      }
-      for (const std::uint32_t inner : graph.innerNeighbours(e)) {
-        if (isLink(e, inner)) {
-          ++outOffset[inner + 1];
-        }
-      }
-    }
-    for (std::uint32_t e = 0; e < nEdges; ++e) {
-      outOffset[e + 1] += outOffset[e];
-    }
-    std::vector<std::uint32_t> outLinks(outOffset[nEdges]);
-    std::vector<std::uint32_t> outFill(outOffset.begin(), outOffset.end() - 1);
-    for (std::uint32_t e = 0; e < nEdges; ++e) {
-      if ((stripEnds[e] & kOuterStrip) == 0) {
-        continue;
-      }
-      for (const std::uint32_t inner : graph.innerNeighbours(e)) {
-        if (isLink(e, inner)) {
-          outLinks[outFill[inner]++] = e;
-        }
-      }
-    }
-
-    // the best candidate per head edge so far
-    constexpr auto kNoCandidate = std::numeric_limits<std::uint32_t>::max();
-    std::vector<std::uint32_t> candidateOfHead(nEdges, kNoCandidate);
-    std::vector<float> qualityOfHead(nEdges, std::numeric_limits<float>::max());
-    std::vector<FittedPath> headCandidates;
-    // `edges` from the head inwards
-    const auto store = [&](const std::uint32_t head, const State& state,
-                           const float quality,
-                           const std::vector<std::uint32_t>& edges) {
-      qualityOfHead[head] = quality;
-      if (candidateOfHead[head] == kNoCandidate) {
-        candidateOfHead[head] =
-            static_cast<std::uint32_t>(headCandidates.size());
-        headCandidates.emplace_back(state, edges);
-      } else {
-        headCandidates[candidateOfHead[head]] = FittedPath{state, edges};
-      }
-    };
-
-    // The strips picked up outwards from a pixel path, `pixelPath` from its
-    // head inwards: each strip edge reached ends a candidate path of its own.
-    std::vector<std::uint32_t> pixelPath;
-    std::vector<std::uint32_t> stripPath;
-    std::vector<std::uint32_t> fullPath;
-    const auto extend = [&](const auto& self, const std::uint32_t e,
-                            const State& state) -> void {
-      stripPath.push_back(e);
-      const auto total =
-          static_cast<std::uint32_t>(pixelPath.size() + stripPath.size());
-      const auto nPixels = static_cast<std::uint32_t>(pixelPath.size()) + 1;
-      const auto nStrips = static_cast<std::uint32_t>(stripPath.size());
-      const bool tooFew = tooFewStrips(nPixels, nStrips);
-      const float quality = -state.score / static_cast<float>(total + 1);
-      if (!tooFew && !postFitQOverPtCut(state) &&
-          total >= minPathLength(edgeStorage[e]) &&
-          quality < qualityOfHead[e]) {
-        fullPath.assign(stripPath.rbegin(), stripPath.rend());
-        fullPath.insert(fullPath.end(), pixelPath.begin(), pixelPath.end());
-        store(e, state, quality, fullPath);
-      }
-      // at most `level[e] - 1` strips are still to come, one per edge
-      if (!tooFew || nStrips + level[e] - 1 >= m_cfg.mixedMinStrips) {
-        for (std::uint32_t k = outOffset[e]; k < outOffset[e + 1]; ++k) {
-          const std::uint32_t outer = outLinks[k];
-          State outerState = state;
-          // from the strip this state is at, the inner node of `outer`
-          if (filter.update(
-                  nodeView, edgeStorage[outer].n2, edgeStorage[e].n2,
-                  linkFor(nodeView, edgeStorage[e].n2, edgeStorage[outer].n2),
-                  outerState)) {
-            self(self, outer, outerState);
-          }
-        }
-      }
-      stripPath.pop_back();
-    };
-
-    // Each pixel head's best path, kept as a seed if long enough, then
-    // extended with strips from the head's outer node.
-    for (std::uint32_t head = 0; head < nEdges; ++head) {
-      const edge_t& headEdge = edgeStorage[head];
-      if ((stripEnds[head] & kOuterStrip) != 0 || edgesToRoot[head] == 0) {
-        continue;
-      }
-      // A head with no strip to extend to only needs a path long enough to be
-      // a seed of its own; one that can extend needs any path.
-      const bool canExtend = outOffset[head] != outOffset[head + 1];
-      minLength = canExtend ? 1 : minPathLength(headEdge);
-      if (edgesToRoot[head] < minLength) {
-        continue;
-      }
-      State state;
-      if (!startState(headEdge, state)) {
-        continue;
-      }
-      bestQuality = std::numeric_limits<float>::max();
-      bestPath.clear();
-      search(search, head, state);
-      if (bestPath.empty()) {
-        continue;
-      }
-      if (bestPath.size() >= minPathLength(headEdge)) {
-        store(head, bestState, bestQuality, bestPath);
-      }
-      // too few pixels for a path that cannot reach enough strips
-      const auto nChainPixels = static_cast<std::uint32_t>(bestPath.size()) + 1;
-      if (m_cfg.mixedMinStrips > 0 && nChainPixels < m_cfg.mixedFewPixels &&
-          level[head] - 1 < m_cfg.mixedMinStrips) {
-        continue;
-      }
-      pixelPath = bestPath;
-      for (std::uint32_t k = outOffset[head]; k < outOffset[head + 1]; ++k) {
-        const std::uint32_t outer = outLinks[k];
-        State outerState = bestState;
-        // the state is at the path's innermost pixel, not at the head's
-        // outer node: the first strip is reached from there
-        if (filter.update(nodeView, edgeStorage[outer].n2,
-                          edgeStorage[bestPath.back()].n1,
-                          linkFor(nodeView, edgeStorage[bestPath.back()].n1,
-                                  edgeStorage[outer].n2),
-                          outerState)) {
-          extend(extend, outer, outerState);
-        }
-      }
-    }
-
-    // Chains of strips alone, inwards as usual.
-    stripsOnlyInward = true;
-    for (std::uint32_t head = 0; head < nEdges; ++head) {
-      const edge_t& headEdge = edgeStorage[head];
-      if (stripEnds[head] != kStripStrip) {
-        continue;
-      }
-      minLength = minPathLength(headEdge);
-      if (stripEdgesToRoot[head] == 0 || stripEdgesToRoot[head] < minLength) {
-        continue;
-      }
-      State state;
-      if (!startState(headEdge, state)) {
-        continue;
-      }
-      bestQuality = std::numeric_limits<float>::max();
-      bestPath.clear();
-      search(search, head, state);
-      if (!bestPath.empty() && bestQuality < qualityOfHead[head]) {
-        store(head, bestState, bestQuality, bestPath);
-      }
-    }
-    stripsOnlyInward = false;
-
-    // in the order of the heads, as the inward search gives them
-    candidates.reserve(headCandidates.size());
-    for (std::uint32_t head = 0; head < nEdges; ++head) {
-      if (candidateOfHead[head] != kNoCandidate) {
-        candidates.push_back(std::move(headCandidates[candidateOfHead[head]]));
-      }
-    }
-    return candidates;
-  }
-
-  // The GBTS inward search, with the `mixedMinStrips` cut. An edge without
-  // an inner neighbour is a path of one edge, a seed only where the minimum
-  // length comes down to one.
-  const bool singleEdgeSeeds =
-      m_cfg.minSeedLevel <= 1 || (m_cfg.addTriplets && m_cfg.minSeedLevel <= 2);
-  std::vector<std::uint32_t> allEdges;
-  if (singleEdgeSeeds) {
-    allEdges.resize(nEdges);
-    std::iota(allEdges.begin(), allEdges.end(), 0u);
-  }
-
-  for (const std::uint32_t head : singleEdgeSeeds ? allEdges : linkedEdges) {
-    const edge_t& headEdge = edgeStorage[head];
-
-    minLength = minPathLength(headEdge);
-
-    if (edgesToRoot[head] == 0 || edgesToRoot[head] < minLength) {
+  // The links from an edge to the edges further out that end on a strip,
+  // the ones the strip pickup follows: the same links as the inward search,
+  // the other way, with the inner neighbours inverted.
+  std::vector<std::uint32_t> outOffset(nEdges + 1, 0);
+  const auto isLink = [&](const std::uint32_t e, const std::uint32_t inner) {
+    return level[inner] <= maxLength && level[inner] == level[e] + 1;
+  };
+  for (std::uint32_t e = 0; e < nEdges; ++e) {
+    if ((stripEnds[e] & kOuterStrip) == 0) {
       continue;
     }
+    for (const std::uint32_t inner : graph.innerNeighbours(e)) {
+      if (isLink(e, inner)) {
+        ++outOffset[inner + 1];
+      }
+    }
+  }
+  for (std::uint32_t e = 0; e < nEdges; ++e) {
+    outOffset[e + 1] += outOffset[e];
+  }
+  std::vector<std::uint32_t> outLinks(outOffset[nEdges]);
+  std::vector<std::uint32_t> outFill(outOffset.begin(), outOffset.end() - 1);
+  for (std::uint32_t e = 0; e < nEdges; ++e) {
+    if ((stripEnds[e] & kOuterStrip) == 0) {
+      continue;
+    }
+    for (const std::uint32_t inner : graph.innerNeighbours(e)) {
+      if (isLink(e, inner)) {
+        outLinks[outFill[inner]++] = e;
+      }
+    }
+  }
 
+  // the best candidate per head edge so far
+  constexpr auto kNoCandidate = std::numeric_limits<std::uint32_t>::max();
+  std::vector<std::uint32_t> candidateOfHead(nEdges, kNoCandidate);
+  std::vector<float> qualityOfHead(nEdges, std::numeric_limits<float>::max());
+  std::vector<FittedPath> headCandidates;
+  // `edges` from the head inwards
+  const auto store = [&](const std::uint32_t head, const State& state,
+                         const float quality,
+                         const std::vector<std::uint32_t>& edges) {
+    qualityOfHead[head] = quality;
+    if (candidateOfHead[head] == kNoCandidate) {
+      candidateOfHead[head] = static_cast<std::uint32_t>(headCandidates.size());
+      headCandidates.emplace_back(state, edges);
+    } else {
+      headCandidates[candidateOfHead[head]] = FittedPath{state, edges};
+    }
+  };
+
+  // The strips picked up outwards from a pixel path, `pixelPath` from its
+  // head inwards: each strip edge reached ends a candidate path of its own.
+  std::vector<std::uint32_t> pixelPath;
+  std::vector<std::uint32_t> stripPath;
+  std::vector<std::uint32_t> fullPath;
+  const auto extend = [&](const auto& self, const std::uint32_t e,
+                          const State& state) -> void {
+    stripPath.push_back(e);
+    const auto total =
+        static_cast<std::uint32_t>(pixelPath.size() + stripPath.size());
+    const auto nPixels = static_cast<std::uint32_t>(pixelPath.size()) + 1;
+    const auto nStrips = static_cast<std::uint32_t>(stripPath.size());
+    const bool tooFew = tooFewStrips(nPixels, nStrips);
+    const float quality = -state.score / static_cast<float>(total + 1);
+    if (!tooFew && total >= minSeedLength && quality < qualityOfHead[e]) {
+      fullPath.assign(stripPath.rbegin(), stripPath.rend());
+      fullPath.insert(fullPath.end(), pixelPath.begin(), pixelPath.end());
+      store(e, state, quality, fullPath);
+    }
+    // at most `level[e] - 1` strips are still to come, one per edge
+    if (!tooFew || nStrips + level[e] - 1 >= m_cfg.mixedMinStrips) {
+      for (std::uint32_t k = outOffset[e]; k < outOffset[e + 1]; ++k) {
+        const std::uint32_t outer = outLinks[k];
+        State outerState = state;
+        // from the strip this state is at, the inner node of `outer`
+        if (filter.update(
+                nodeView, edgeStorage[outer].n2, edgeStorage[e].n2,
+                linkFor(nodeView, edgeStorage[e].n2, edgeStorage[outer].n2),
+                outerState)) {
+          self(self, outer, outerState);
+        }
+      }
+    }
+    stripPath.pop_back();
+  };
+
+  // Each pixel head's best path, kept as a seed if long enough, then
+  // extended with strips from the head's outer node.
+  for (std::uint32_t head = 0; head < nEdges; ++head) {
+    const edge_t& headEdge = edgeStorage[head];
+    if ((stripEnds[head] & kOuterStrip) != 0 || edgesToRoot[head] == 0) {
+      continue;
+    }
+    // A head with no strip to extend to only needs a path long enough to be
+    // a seed of its own; one that can extend needs any path.
+    const bool canExtend = outOffset[head] != outOffset[head + 1];
+    minLength = canExtend ? 1 : minSeedLength;
+    if (edgesToRoot[head] < minLength) {
+      continue;
+    }
     State state;
     if (!startState(headEdge, state)) {
       continue;
     }
-
     bestQuality = std::numeric_limits<float>::max();
     bestPath.clear();
     search(search, head, state);
     if (bestPath.empty()) {
       continue;
     }
-
-    candidates.emplace_back(bestState, bestPath);
+    if (bestPath.size() >= minSeedLength) {
+      store(head, bestState, bestQuality, bestPath);
+    }
+    // too few pixels for a path that cannot reach enough strips
+    const auto nChainPixels = static_cast<std::uint32_t>(bestPath.size()) + 1;
+    if (m_cfg.mixedMinStrips > 0 && nChainPixels < m_cfg.mixedFewPixels &&
+        level[head] - 1 < m_cfg.mixedMinStrips) {
+      continue;
+    }
+    pixelPath = bestPath;
+    for (std::uint32_t k = outOffset[head]; k < outOffset[head + 1]; ++k) {
+      const std::uint32_t outer = outLinks[k];
+      State outerState = bestState;
+      // the state is at the path's innermost pixel, not at the head's
+      // outer node: the first strip is reached from there
+      if (filter.update(nodeView, edgeStorage[outer].n2,
+                        edgeStorage[bestPath.back()].n1,
+                        linkFor(nodeView, edgeStorage[bestPath.back()].n1,
+                                edgeStorage[outer].n2),
+                        outerState)) {
+        extend(extend, outer, outerState);
+      }
+    }
   }
 
+  // Chains of strips alone, inwards as usual.
+  stripsOnlyInward = true;
+  for (std::uint32_t head = 0; head < nEdges; ++head) {
+    const edge_t& headEdge = edgeStorage[head];
+    if (stripEnds[head] != kStripStrip) {
+      continue;
+    }
+    minLength = minSeedLength;
+    if (stripEdgesToRoot[head] == 0 || stripEdgesToRoot[head] < minLength) {
+      continue;
+    }
+    State state;
+    if (!startState(headEdge, state)) {
+      continue;
+    }
+    bestQuality = std::numeric_limits<float>::max();
+    bestPath.clear();
+    search(search, head, state);
+    if (!bestPath.empty() && bestQuality < qualityOfHead[head]) {
+      store(head, bestState, bestQuality, bestPath);
+    }
+  }
+  stripsOnlyInward = false;
+
+  // in the order of the heads
+  std::vector<FittedPath> candidates;
+  candidates.reserve(headCandidates.size());
+  for (std::uint32_t head = 0; head < nEdges; ++head) {
+    if (candidateOfHead[head] != kNoCandidate) {
+      candidates.push_back(std::move(headCandidates[candidateOfHead[head]]));
+    }
+  }
   return candidates;
 }
 
@@ -716,7 +608,7 @@ TripletGbtsSeedSelector::ChainLevels TripletGbtsSeedSelector::chainLevels(
   // The edges that hold a neighbour, in order. Any other edge ends every chain
   // it is in, so it settles nothing below and heads no path of more than one
   // edge, which makes no seed unless the minimum length is one.
-  std::vector<std::uint32_t>& linkedEdges = result.linkedEdges;
+  std::vector<std::uint32_t> linkedEdges;
   for (std::uint32_t e = 0; e < nEdges; ++e) {
     if (!graph.innerNeighbours(e).empty()) {
       linkedEdges.push_back(e);
@@ -764,17 +656,6 @@ TripletGbtsSeedSelector::ChainLevels TripletGbtsSeedSelector::chainLevels(
   }
 
   return result;
-}
-
-std::uint32_t TripletGbtsSeedSelector::minPathLength(
-    const detail::TripletGbtsEdge& head) const {
-  // `addTriplets` accepts one edge short at low eta
-  std::uint32_t length = m_cfg.minSeedLevel;
-  if (m_cfg.addTriplets && length > 0 &&
-      std::abs(-std::log(head.expEta)) <= m_cfg.maxAbsEtaAddTriplets) {
-    --length;
-  }
-  return length;
 }
 
 TripletGbtsSeedSelector::SeedCandidates
@@ -1024,48 +905,6 @@ float TripletGbtsSeedSelector::estimateCurvature(
 
   // curvature in units of 1/mm
   return B / std::sqrt(1 + A * A);
-}
-
-void TripletGbtsSeedSelector::removeClones(SeedCandidates& candidates,
-                                           const std::uint32_t nNodes) const {
-  std::vector<SeedCandidate>& vSeedCandidates = candidates.candidates;
-  const std::vector<std::pair<float, std::uint32_t>>& vArgSort =
-      candidates.ranking;
-
-  // hit to track associations, indexed by graph node index
-  std::vector<std::uint32_t> h2t(nNodes + 1, 0);
-
-  std::uint32_t trackId = 0;
-  for (const auto& args : vArgSort) {
-    const auto& seed = vSeedCandidates[args.second];
-    ++trackId;
-    for (const SpacePointIndex node : seed.nodes) {
-      const std::uint32_t hitId = node + 1;
-      const std::uint32_t tid = h2t[hitId];
-      // unused hit or used by a lesser track
-      if (tid == 0 || tid > trackId) {
-        h2t[hitId] = trackId;
-      }
-    }
-  }
-
-  std::uint32_t trackIdx = 0;
-  for (const auto& args : vArgSort) {
-    const auto& seed = vSeedCandidates[args.second].nodes;
-    const auto nTotal = static_cast<std::uint32_t>(seed.size());
-    std::uint32_t nOther = 0;
-    trackId = trackIdx + 1;
-    ++trackIdx;
-    for (const SpacePointIndex node : seed) {
-      // taken by a better candidate
-      if (h2t[node + 1] != trackId) {
-        nOther++;
-      }
-    }
-    if (nOther > m_cfg.hitShareThreshold * nTotal) {
-      vSeedCandidates[args.second].rejected = true;
-    }
-  }
 }
 
 void TripletGbtsSeedSelector::writeSeeds(

@@ -357,10 +357,9 @@ to, leaving out those in a closed loop of links.
 @ref gbts-levels and the @ref gbts-extraction on the triplet graph with its own
 steering, on the same @ref Acts::Experimental::GbtsTrackingFilter. Its
 `TripletGbtsSeedSelector::Config` carries the options it needs: those it shares
-with `GraphBasedTrackSeeder::Config` (`maxChainLength`,
-`postFitQOverPtFactor`, `hitShareThreshold`), and its own one `minSeedLevel`
-for the whole graph, `addTriplets` for three space point seeds, and the
-splitting of long seeds. The selection of the seed candidates is the
+with `GraphBasedTrackSeeder::Config` (`maxChainLength`, `hitShareThreshold`),
+and its own one `minSeedLevel` for the whole graph (2 for three space point
+seeds), and the splitting of long seeds. The selection of the seed candidates is the
 triplet graph's own: at most a few three space
 point candidates per middle space point, those closest to the interaction
 region, then a clone removal that calls a candidate a clone only against a
@@ -379,12 +378,15 @@ were inserted, with their positions, layers, stereo pairs and variances.
 | `stripLayersFromTable` | only the triplets whose two node pairs are both layer pairs of the bin connection table, so that the table decides every layer link |
 
 A graph extended into the pixel nodes holds chains that cross from the strips
-into the pixels. With these options of `TripletGbtsSeedSelector::Config` the
-selector searches such a graph in two directions:
+into the pixels. The selector searches it in two directions: each pixel head's
+path inwards first, then the strip space points picked up outwards from its
+outer node with `GbtsTrackingFilter::update` stepping outwards, each strip edge
+reached ending a candidate; chains of strips alone are searched inwards and end
+at their innermost strip edge. These options of
+`TripletGbtsSeedSelector::Config` steer it:
 
 | Option of `TripletGbtsSeedSelector::Config` | Effect |
 | --- | --- |
-| `pixelsInwardStripsOutward` | search each pixel head's path inwards first, then pick up strip space points outwards from its outer node with `GbtsTrackingFilter::update` stepping outwards, each strip edge reached ending a candidate; chains of strips alone are searched inwards and end at their innermost strip edge |
 | `mixedMinStrips`, `mixedFewPixels` | a path with both pixel and strip space points but fewer than `mixedFewPixels` pixel ones needs at least `mixedMinStrips` strip ones |
 | `maxInnermostChi2` | a seed of pixel and strip space points, 4 or more, refitted out-to-in, loses its innermost space point if that does not fit the others, the fit of the others becoming the seed's |
 | `linkGeometry` | step the filter with the field and radiation lengths of the geometry's bin link between each step's two eta bins, as the prompt graph's edges are, instead of `magneticField` and `radLen` for every step |

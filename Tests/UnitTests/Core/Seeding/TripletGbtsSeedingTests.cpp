@@ -638,6 +638,8 @@ struct SeedTally {
   std::vector<std::size_t> hits;
   /// Seeds mixing hits of more than one track.
   std::size_t impure{};
+  /// The most hits a seed mixing tracks takes from any one of them.
+  std::size_t impureMostFromOneTrack{};
   /// The space point indices of every seed, in output order.
   std::vector<std::vector<std::uint32_t>> seedHits;
   std::string report;
@@ -681,6 +683,13 @@ SeedTally runSeeding(const SeederSetup& setup,
     }
     if (!pure) {
       ++tally.impure;
+      std::map<std::uint32_t, std::size_t> perTrack;
+      for (const auto index : indices) {
+        const std::size_t n =
+            ++perTrack[spacePoints.at(index).extra(trackColumn)];
+        tally.impureMostFromOneTrack =
+            std::max(tally.impureMostFromOneTrack, n);
+      }
     }
     tally.seeds.at(track) += 1;
     tally.longest.at(track) = std::max(tally.longest.at(track), indices.size());
@@ -688,7 +697,8 @@ SeedTally runSeeding(const SeederSetup& setup,
 
   std::ostringstream detail;
   detail << "seeds: " << seeds.size() << " for " << tracks.size() << " tracks, "
-         << tally.impure << " mixing tracks\n";
+         << tally.impure << " mixing tracks (at most "
+         << tally.impureMostFromOneTrack << " hit(s) from one track)\n";
   for (std::size_t track = 0; track < tracks.size(); ++track) {
     detail << "  track " << track << ": " << tally.seeds[track] << " seed(s)"
            << ", longest " << tally.longest[track] << " of "
@@ -931,54 +941,29 @@ BOOST_AUTO_TEST_CASE(LinkGeometryGivesTheFilterItsField) {
 
 // The same among a tight bundle of tracks, whose triplets the search mixes:
 // every track still has to come back whole, which is the filter and clone
-// removal resolving the branching.
+// removal resolving the branching. The pairwise clone removal compares a
+// candidate with one kept seed at a time, so a seed mixing tracks can stay
+// when it takes one hit from each, but never two hits of one track, which
+// would make it a clone of that track's seed.
 BOOST_AUTO_TEST_CASE(SeedsFromDenseDisplacedTracks) {
   const ToyDetector detector = stripBarrelDetector();
   const std::vector<Track> tracks = makeDenseDisplacedTracks();
   const SpacePointContainer spacePoints = makeSpacePoints(detector, tracks);
 
-  const SeedTally tally = runSeeding(makeSeeder(detector), spacePoints, tracks);
+  const SeedTally tally = runSeeding(
+      makeSeeder(detector, {},
+                 [](Experimental::TripletGbtsSeedSelector::Config& sel) {
+                   sel.maxTripletsPerMiddleNode = 2;
+                   sel.dropTripletsSharingLonger = true;
+                 }),
+      spacePoints, tracks);
 
   BOOST_TEST_MESSAGE(tally.report);
 
-  BOOST_CHECK_EQUAL(tally.impure, 0u);
+  BOOST_CHECK_LE(tally.impureMostFromOneTrack, 1u);
   for (std::size_t track = 0; track < tracks.size(); ++track) {
     BOOST_CHECK_GE(tally.seeds[track], 1u);
     BOOST_CHECK_EQUAL(tally.longest[track], tally.hits[track]);
-  }
-}
-
-// Pairwise clone removal calls a candidate a clone only where the default
-// would too, so it keeps every seed the default keeps.
-BOOST_AUTO_TEST_CASE(PairwiseCloneRemovalKeepsEverySeedTheDefaultKeeps) {
-  const ToyDetector detector = stripBarrelDetector();
-  const std::vector<Track> tracks = makeDenseDisplacedTracks();
-  const SpacePointContainer spacePoints = makeSpacePoints(detector, tracks);
-
-  const SeedTally byDefault =
-      runSeeding(makeSeeder(detector), spacePoints, tracks);
-
-  for (const bool dropFullyTaken : {false, true}) {
-    const SeederSetup setup = makeSeeder(
-        detector, {},
-        [dropFullyTaken](Experimental::TripletGbtsSeedSelector::Config& sel) {
-          sel.pairwiseCloneRemoval = true;
-          sel.dropFullyTakenTriplets = dropFullyTaken;
-        });
-    const SeedTally pairwise = runSeeding(setup, spacePoints, tracks);
-
-    BOOST_TEST_MESSAGE("dropFullyTakenTriplets " << dropFullyTaken << ": "
-                                                 << pairwise.report);
-
-    std::multiset<std::vector<std::uint32_t>> kept(pairwise.seedHits.begin(),
-                                                   pairwise.seedHits.end());
-    for (const std::vector<std::uint32_t>& seed : byDefault.seedHits) {
-      const auto found = kept.find(seed);
-      BOOST_CHECK(found != kept.end());
-      if (found != kept.end()) {
-        kept.erase(found);
-      }
-    }
   }
 }
 
@@ -994,7 +979,6 @@ BOOST_AUTO_TEST_CASE(DropTripletsSharingLongerKeepsEveryTrackWhole) {
         makeSeeder(detector, {},
                    [dropSharingLonger](
                        Experimental::TripletGbtsSeedSelector::Config& sel) {
-                     sel.pairwiseCloneRemoval = true;
                      sel.dropTripletsSharingLonger = dropSharingLonger;
                    }),
         spacePoints, tracks);
@@ -1024,7 +1008,6 @@ BOOST_AUTO_TEST_CASE(TripletCapPerMiddleNodeKeepsEveryTrackWhole) {
     const SeedTally tally = runSeeding(
         makeSeeder(detector, {},
                    [cap](Experimental::TripletGbtsSeedSelector::Config& sel) {
-                     sel.pairwiseCloneRemoval = true;
                      sel.maxTripletsPerMiddleNode = cap;
                      // a split seed's halves are triplets the cap never saw
                      sel.maxSeedSplitEta = 0.f;
@@ -1184,8 +1167,7 @@ BOOST_AUTO_TEST_CASE(StripSearchFromTableSearchesOnlyTheTable) {
 // With the pixels searched inwards and the strips picked up outwards, chains of
 // strips alone are searched inwards on their own and do not step into an edge
 // ending on a pixel: a strip chain ends at its innermost strip edge even with
-// a pixel further in, which on its own makes no pixel path. The plain GBTS
-// search takes the pixel in, and the strips are calibrated either way.
+// a pixel further in, which on its own makes no pixel path.
 BOOST_AUTO_TEST_CASE(HybridSearchStripChainsEndAtTheirInnermostStrip) {
   const ToyDetector detector = pixelStripBarrelDetector();
   constexpr std::size_t kFirstStripLayer = 3;
@@ -1201,18 +1183,11 @@ BOOST_AUTO_TEST_CASE(HybridSearchStripChainsEndAtTheirInnermostStrip) {
   for (const float walk : {0.f, 8.f}) {
     const SpacePointContainer spacePoints =
         makeSpacePoints(detector, tracks, walk);
-    const auto sizes = [&](const bool pixelsInwardStripsOutward) {
-      const SeederSetup setup = makeSeeder(
-          detector, {},
-          [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
-            selector.pixelsInwardStripsOutward = pixelsInwardStripsOutward;
-          },
-          {}, true);
-      return seedSizesPerTrack(setup, spacePoints, tracks.size(), layers);
-    };
+    const SeederSetup setup = makeSeeder(detector, {}, {}, {}, true);
     BOOST_TEST_CONTEXT("walk " << walk) {
-      BOOST_CHECK(sizes(true) == std::vector<std::size_t>(tracks.size(), 4u));
-      BOOST_CHECK(sizes(false) == std::vector<std::size_t>(tracks.size(), 5u));
+      BOOST_CHECK(
+          seedSizesPerTrack(setup, spacePoints, tracks.size(), layers) ==
+          std::vector<std::size_t>(tracks.size(), 4u));
     }
   }
 }
@@ -1253,7 +1228,6 @@ BOOST_AUTO_TEST_CASE(HybridSeedsDropAnInnermostSpacePointOffTheTrack) {
     const SeederSetup setup = makeSeeder(
         detector, {},
         [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
-          selector.pixelsInwardStripsOutward = true;
           selector.maxInnermostChi2 = maxInnermostChi2;
         },
         {}, true);
@@ -1301,8 +1275,7 @@ BOOST_AUTO_TEST_CASE(HybridSeedsDropAnInnermostSpacePointOffTheTrack) {
 }
 
 // A mixed path with fewer than mixedFewPixels pixels needs mixedMinStrips
-// strips; short of them, the pixels make the seed on their own. The same with
-// the strips searched inwards with the pixels.
+// strips; short of them, the pixels make the seed on their own.
 BOOST_AUTO_TEST_CASE(HybridSearchMixedPathsNeedTheirStrips) {
   const ToyDetector detector = pixelStripBarrelDetector();
   // three pixels each, then one, two and four strips
@@ -1315,12 +1288,10 @@ BOOST_AUTO_TEST_CASE(HybridSearchMixedPathsNeedTheirStrips) {
       makeSpacePoints(detector, tracks, 3.f);
 
   const auto seedSizes = [&](const std::uint32_t mixedMinStrips,
-                             const std::uint32_t mixedFewPixels,
-                             const bool pixelsInwardStripsOutward) {
+                             const std::uint32_t mixedFewPixels) {
     const SeederSetup setup = makeSeeder(
         detector, {},
         [&](Experimental::TripletGbtsSeedSelector::Config& selector) {
-          selector.pixelsInwardStripsOutward = pixelsInwardStripsOutward;
           selector.mixedMinStrips = mixedMinStrips;
           selector.mixedFewPixels = mixedFewPixels;
         },
@@ -1329,20 +1300,11 @@ BOOST_AUTO_TEST_CASE(HybridSearchMixedPathsNeedTheirStrips) {
   };
 
   using Sizes = std::vector<std::size_t>;
-  for (const bool pixelsInwardStripsOutward : {true, false}) {
-    BOOST_TEST_CONTEXT("pixelsInwardStripsOutward "
-                       << pixelsInwardStripsOutward) {
-      BOOST_CHECK(seedSizes(0, 4, pixelsInwardStripsOutward) ==
-                  (Sizes{4, 5, 7}));
-      BOOST_CHECK(seedSizes(2, 4, pixelsInwardStripsOutward) ==
-                  (Sizes{3, 5, 7}));
-      BOOST_CHECK(seedSizes(3, 4, pixelsInwardStripsOutward) ==
-                  (Sizes{3, 3, 7}));
-      // three pixels are not few once mixedFewPixels is three
-      BOOST_CHECK(seedSizes(3, 3, pixelsInwardStripsOutward) ==
-                  (Sizes{4, 5, 7}));
-    }
-  }
+  BOOST_CHECK(seedSizes(0, 4) == (Sizes{4, 5, 7}));
+  BOOST_CHECK(seedSizes(2, 4) == (Sizes{3, 5, 7}));
+  BOOST_CHECK(seedSizes(3, 4) == (Sizes{3, 3, 7}));
+  // three pixels are not few once mixedFewPixels is three
+  BOOST_CHECK(seedSizes(3, 3) == (Sizes{4, 5, 7}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -21,7 +21,6 @@
 
 #include <array>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,6 +40,13 @@ namespace Acts::Experimental {
 /// already fitted and cut on, so it keeps a few triplets per middle space
 /// point, calls a candidate a clone only against a single better one, and cuts
 /// on the triplet quality.
+///
+/// The pixel space points of a path are searched inwards first, and its strip
+/// space points then picked up outwards from the outermost pixel, with the
+/// state the pixels gave (`GbtsTrackingFilter::update`, stepping outwards):
+/// the pixel chains do not depend on a fit started in the strips, and the
+/// strips are calibrated with a direction the pixels set. Chains of strips
+/// alone are searched inwards, and end at their innermost strip edge.
 class TripletGbtsSeedSelector {
  public:
   struct Config {
@@ -48,16 +54,9 @@ class TripletGbtsSeedSelector {
 
     /// Longest chain of edges followed; edges in longer chains are left out.
     std::uint32_t maxChainLength = 15;
-    /// Fewest edges on a path that make a seed.
+    /// Fewest edges on a path that make a seed: 2 for seeds of three space
+    /// points.
     std::uint32_t minSeedLevel = 3;
-    /// Accept paths one edge short of `minSeedLevel` at |eta| up to
-    /// `maxAbsEtaAddTriplets`.
-    bool addTriplets = false;
-    /// See `addTriplets`.
-    float maxAbsEtaAddTriplets = 1.5;
-    /// Drop a complete path whose fitted |q/pT| times this is above the
-    /// filter's largest |q/pT|; 0 switches it off.
-    float postFitQOverPtFactor = 0.0f;
 
     /// Field (Bz, Br) the tracking filter bends the paths in, and the
     /// radiation lengths it scatters them by, per step. The triplet graph's
@@ -93,66 +92,35 @@ class TripletGbtsSeedSelector {
     /// See above.
     float maxInvRadDiff = 0.7e-2 / UnitConstants::m;
 
-    /// A candidate is a clone if better candidates hold more than this
-    /// fraction of its space points (see `pairwiseCloneRemoval`).
+    /// A candidate is a clone when a single better candidate that was kept
+    /// holds more than this fraction of its space points. Unlike the GBTS
+    /// clone removal, better candidates between them do not count: in the
+    /// dense triplet graph that removes a true three space point seed whenever
+    /// two unrelated better candidates take one of its space points each.
     float hitShareThreshold = 0.49;
 
     /// Keep at most this many three space point candidates per middle node,
-    /// those whose helix through the three passes closest to the beamline
-    /// and the interaction region by `tripletD0Weight` |d0| +
-    /// `tripletZ0Weight` |z0|, before the clone removal. The filter's quality
+    /// those whose helix through the three passes closest to the interaction
+    /// region in z (|z0|), before the clone removal. The filter's quality
     /// barely tells a true triplet from a fake one, which this does better.
     /// Zero for no limit.
     std::uint32_t maxTripletsPerMiddleNode = 0;
-    /// See `maxTripletsPerMiddleNode`.
-    float tripletD0Weight = 0.01f / UnitConstants::mm;
-    /// See `maxTripletsPerMiddleNode`.
-    float tripletZ0Weight = 0.005f / UnitConstants::mm;
-    /// Call a seed candidate a clone only when a single better candidate
-    /// that was kept holds more than `hitShareThreshold` of its space points,
-    /// rather than when better candidates between them, kept or not, hold
-    /// that many (the GBTS clone removal). In the dense triplet graph the
-    /// latter removes a true three space point seed whenever two unrelated
-    /// better candidates take one of its space points each.
-    bool pairwiseCloneRemoval = false;
-    /// With `pairwiseCloneRemoval`, still drop a three space point candidate
-    /// all of whose space points kept better candidates hold.
-    bool dropFullyTakenTriplets = false;
-    /// With `pairwiseCloneRemoval`, also drop a three space point candidate
-    /// that shares any space point with a kept better candidate of four or
-    /// more: most often the same track, seeded again from a piece of it.
+    /// Also drop a three space point candidate that shares any space point
+    /// with a kept better candidate of four or more: most often the same
+    /// track, seeded again from a piece of it.
     bool dropTripletsSharingLonger = false;
-    /// Drop a seed of three space points whose triplet quality is below this,
-    /// after the clone removal, in which it still takes part. Most such seeds
-    /// find no track, and the low quality ones least often. The lowest float
-    /// (or below) switches it off.
-    float minTripletQuality = -std::numeric_limits<float>::infinity();
-    /// As `minTripletQuality`, for a seed of four or more space points with
-    /// |eta| (of its fit) at or above `tripletQualityForwardMinAbsEta`, on the
-    /// mean quality of its triplets that carry one.
-    float minMeanTripletQualityForward =
-        -std::numeric_limits<float>::infinity();
-    /// See `minMeanTripletQualityForward`.
-    float tripletQualityForwardMinAbsEta = 1.4f;
-    /// In place of `minTripletQuality`, if not empty: the minimum triplet
-    /// quality of a seed of three space points per bin of its lever arm (the
-    /// radial distance from its inner to its outer space point), the bin edges
-    /// in `tripletQualityLeverEdges` and one value per bin in
-    /// `minTripletQualityPerLever`; no cut outside the edges. A triplet with a
-    /// long lever arm needs a higher quality to be worth following.
+    /// The minimum triplet quality of a seed of three space points per bin of
+    /// its lever arm (the radial distance from its inner to its outer space
+    /// point), the bin edges in `tripletQualityLeverEdges` and one value per
+    /// bin in `minTripletQualityPerLever`; no cut outside the edges, none if
+    /// empty. Applied after the clone removal, in which such a seed still
+    /// takes part. Most such seeds find no track, the low quality ones least
+    /// often, and a triplet with a long lever arm needs a higher quality to be
+    /// worth following.
     std::vector<float> tripletQualityLeverEdges;
     /// See `tripletQualityLeverEdges`.
     std::vector<float> minTripletQualityPerLever;
 
-    // The search of a graph with both pixel and strip nodes.
-
-    /// Search the pixels of a path inwards first, then pick up its strip space
-    /// points outwards from the outermost pixel, with the state the pixels
-    /// gave (`GbtsTrackingFilter::update`, stepping outwards). The pixel chains
-    /// then do not depend on a fit started in the strips, and the strips are
-    /// calibrated with a direction the pixels set. Chains of strips alone are
-    /// searched inwards, and end at their innermost strip edge.
-    bool pixelsInwardStripsOutward = false;
     /// A path with both pixel and strip space points but fewer than
     /// `mixedFewPixels` pixel ones needs at least `mixedMinStrips` strip ones:
     /// one or two loosely constrained strip points line up by chance, and
@@ -220,8 +188,6 @@ class TripletGbtsSeedSelector {
 
   /// The chain lengths of a graph's edges.
   struct ChainLevels {
-    /// The edges that have an inner neighbour, in order.
-    std::vector<std::uint32_t> linkedEdges;
     /// Length of the longest chain from an edge outwards, the edge included;
     /// above `maxChainLength` for an edge left out.
     std::vector<std::uint32_t> level;
@@ -234,13 +200,8 @@ class TripletGbtsSeedSelector {
   /// @return The chain lengths of its edges
   ChainLevels chainLevels(const detail::TripletGbtsGraph& graph) const;
 
-  /// @param head The head edge of a path
-  /// @return The fewest edges a path from it needs to make a seed
-  std::uint32_t minPathLength(const detail::TripletGbtsEdge& head) const;
-
-  /// The best fitted path per head edge: the GBTS inward search, or with
-  /// `pixelsInwardStripsOutward` on a graph with strip nodes the pixels
-  /// inwards and the strips outwards, with the `mixedMinStrips` cut.
+  /// The best fitted path per head edge: the pixels inwards and the strips
+  /// outwards, with the `mixedMinStrips` cut.
   /// @param nodeView View of the nodes
   /// @param graph The graph, ordered outside in
   /// @param filter Tracking filter fitting the paths
@@ -267,10 +228,6 @@ class TripletGbtsSeedSelector {
   float estimateCurvature(const detail::GbtsNodeView& nodeView,
                           const std::array<SpacePointIndex, 3>& nodes) const;
 
-  /// Reject the candidates better ones hold more than `hitShareThreshold` of
-  /// the space points of, between them: the GBTS clone removal.
-  void removeClones(SeedCandidates& candidates, std::uint32_t nNodes) const;
-
   /// Reject the three space point candidates beyond
   /// `maxTripletsPerMiddleNode` on their middle node, and take them out of
   /// the ranking.
@@ -278,12 +235,12 @@ class TripletGbtsSeedSelector {
                                 std::uint32_t nNodes,
                                 SeedCandidates& candidates) const;
 
-  /// Reject the candidates that `pairwiseCloneRemoval` and the options
-  /// alongside it remove.
+  /// Reject the clones (`hitShareThreshold`, `dropTripletsSharingLonger`).
   void markClonesPairwise(std::uint32_t nNodes,
                           SeedCandidates& candidates) const;
 
-  /// Per candidate, whether it is below the triplet quality cut.
+  /// Per candidate, whether it is a seed of three space points below the
+  /// triplet quality cut.
   std::vector<bool> belowTripletQuality(const detail::GbtsNodeView& nodeView,
                                         const detail::TripletGbtsGraph& graph,
                                         const SeedCandidates& candidates) const;
