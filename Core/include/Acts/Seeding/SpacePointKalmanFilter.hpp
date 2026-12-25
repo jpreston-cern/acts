@@ -23,6 +23,19 @@
 
 namespace Acts::Experimental {
 
+/// Uncertainty of a strip space point along its outer strip, in half-lengths
+/// of the strip, for a crossing calibrated with a direction: `variance`, plus
+/// the crossing's shift with the predicted direction's own uncertainty. Never
+/// more than uniform over the strip.
+struct SpacePointKalmanFilterStripError final {
+  /// Variance that does not depend on the prediction
+  float variance{};
+  /// Shift of the crossing with the predicted azimuth
+  float dPhi{};
+  /// Shift of the crossing with the predicted cot(theta)
+  float dCotTheta{};
+};
+
 /// Space point as the space point Kalman filter reads it.
 struct SpacePointKalmanFilterInput final {
   /// Global x.
@@ -39,6 +52,10 @@ struct SpacePointKalmanFilterInput final {
   /// Half of the outer strip for a strip space point; the crossing is
   /// unconstrained along it.
   std::optional<std::array<float, 3>> stripHalfVector;
+  /// Uncertainty along the outer strip in z (cylinder) or r (disc), uniform
+  /// over the strip if not set. Across the line of the first two space points
+  /// it is always uniform.
+  std::optional<SpacePointKalmanFilterStripError> stripError{};
 };
 
 /// Field and material between two space points.
@@ -280,9 +297,22 @@ class SpacePointKalmanFilter final {
       const std::array<float, 3>& halfStrip = *measured.stripHalfVector;
       const float halfStripY = toFrame(state, halfStrip[0], halfStrip[1])[1];
       sigmaY = fastHypot(m_cfg.sigmaTransverseStrip, halfStripY * invSqrt3);
+      // in half-lengths of the outer strip
+      float sigmaAlong = invSqrt3;
+      if (measured.stripError.has_value()) {
+        const SpacePointKalmanFilterStripError& error = *measured.stripError;
+        // var(phi) = var(sin(phi)) / cos^2(phi)
+        const float varPhi =
+            out.transverseCov[3] / std::max(1e-6f, cosPhiEnd * cosPhiEnd);
+        sigmaAlong =
+            std::min(invSqrt3, std::sqrt(error.variance +
+                                         error.dPhi * error.dPhi * varPhi +
+                                         error.dCotTheta * error.dCotTheta *
+                                             out.longitudinalCov[2]));
+      }
       sigmaZ = (measured.measuresR ? fastHypot(halfStrip[0], halfStrip[1])
                                    : std::abs(halfStrip[2])) *
-               invSqrt3;
+               sigmaAlong;
     }
 
     // variance of the measured z as scaledVarZ / rCosPsi2, so that the update

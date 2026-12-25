@@ -9,6 +9,8 @@
 #pragma once
 
 #include "Acts/Definitions/Units.hpp"
+#include "Acts/EventData/Types.hpp"
+#include "Acts/Seeding/GbtsBinning.hpp"
 #include "Acts/Seeding/GbtsEdge.hpp"
 #include "Acts/Seeding/SpacePointKalmanFilter.hpp"
 #include "Acts/Seeding/detail/GbtsFilterTypes.hpp"
@@ -66,6 +68,26 @@ class GbtsTrackingFilter final {
     /// - z: 1.5 mm^2
     /// - cot(theta): 0.001
     std::array<float, 2> initialVarianceLongitudinal = {1.5f, 0.001f};
+
+    /// Calibrate a path's strip space points with the path's own direction,
+    /// as the doublet stage and the seed parameter estimate do. A stored strip
+    /// space point is where the two strips cross for a direction it does not
+    /// know, which is up to about 20 mm off along the strip at low pT; fitted
+    /// as stored, it biases the path's slope, and the filter then refuses true
+    /// pixels further in.
+    bool calibrateStrips = false;
+    /// How far along a strip a calibrated crossing may land, as a multiple of
+    /// the strip half-length, as `GbtsGraphBuilder::Config`.
+    float maxStripLengthFraction = 1.1f;
+    /// With `calibrateStrips`, the uncertainty of a calibrated strip node
+    /// along its strip, in z on a barrel layer and r on an endcap disc, is the
+    /// one of the stereo crossing instead of uniform over the strip: the two
+    /// strips' resolution across them (`sigmaTransverseStrip`) over the stereo
+    /// angle, and the crossing's shift with the uncertainty of the predicted
+    /// direction it was calibrated with, never more than the uniform one. A
+    /// node the calibration cannot place keeps the uniform one, and so does
+    /// the node's uncertainty in edgeFrameY.
+    bool useStereoStripError = false;
   };
 
   /// @param config Configuration for seed finder
@@ -77,6 +99,57 @@ class GbtsTrackingFilter final {
                      float minPt,
                      std::unique_ptr<const Logger> logger = getDefaultLogger(
                          "GbtsTrackingFilter", Logging::Level::INFO));
+
+  /// @return The configuration
+  const Config& config() const { return m_cfg; }
+
+  /// State at the outer node of a pair, looking inwards. The fit only reads
+  /// the two nodes, so any graph's edge can start one.
+  /// @param nodeView View of the node positions and layers
+  /// @param inner Inner node of the head edge
+  /// @param outer Outer node of the head edge
+  /// @param directions If not null, the strip nodes it holds are calibrated
+  ///        with its directions, here and in every update of the state; it must
+  ///        outlive the state's updates
+  /// @return Initial state
+  detail::GbtsEdgeState initialize(
+      const detail::GbtsNodeView& nodeView, SpacePointIndex inner,
+      SpacePointIndex outer,
+      const detail::GbtsStripDirections* directions = nullptr) const;
+
+  /// @param state State at the last node
+  /// @return Track parameters at the last node, moving as the fit does
+  SpacePointKalmanFilterParameters parameters(
+      const detail::GbtsEdgeState& state) const {
+    return m_filter.parameters(state.filter);
+  }
+
+  /// Step the state from the node it was last updated with to a new node and
+  /// update it with the new node. The step can go either way: inwards, as the
+  /// seeder does along an edge, or outwards, so that a path fitted inwards can
+  /// be extended outwards; the state stays in the frame of the chain's head
+  /// edge. The step starts at the state's own point (the last node, calibrated
+  /// along its strip for a strip node), so the caller chooses the order of a
+  /// path's nodes, and the last node need not be a neighbour of `newNode` in
+  /// the path.
+  /// @param nodeView View of the node positions and layers
+  /// @param newNode Node to update with
+  /// @param link Field and material between the last node and `newNode`
+  /// @param state State at the last node
+  /// @return False if the node is rejected
+  bool update(const detail::GbtsNodeView& nodeView, SpacePointIndex newNode,
+              const GbtsBinLink& link, detail::GbtsEdgeState& state) const;
+
+  /// As `update`, but the new node is taken whatever its chi2: to refit a
+  /// path that the search has already made.
+  /// @param nodeView View of the node positions and layers
+  /// @param newNode Node to update with
+  /// @param link Field and material between the last node and `newNode`
+  /// @param state State at the last node
+  /// @return False if the node is rejected by one of the other cuts
+  bool updateWithoutChi2Cuts(const detail::GbtsNodeView& nodeView,
+                             SpacePointIndex newNode, const GbtsBinLink& link,
+                             detail::GbtsEdgeState& state) const;
 
  private:
   // Only the seeder walks the edge graph.
@@ -99,13 +172,6 @@ class GbtsTrackingFilter final {
   /// @return Logger reference
   const Logger& logger() const { return *m_logger; }
 
-  /// State at the outer node of a head edge, fitting inwards.
-  /// @param nodeView View of the node positions and layers
-  /// @param edge Head edge of the chain
-  /// @return Initial state
-  detail::GbtsEdgeState initialize(const detail::GbtsNodeView& nodeView,
-                                   const GbtsEdge& edge) const;
-
   /// Step the state to the inner node of the edge and update it with that node.
   /// @param nodeView View of the node positions and layers
   /// @param edge Edge whose inner node is added
@@ -124,12 +190,32 @@ class GbtsTrackingFilter final {
               detail::GbtsEdgeState& state,
               detail::GbtsCutFailure& failure) const;
 
-  /// Both `update`s, with the failure reported only if not null.
-  template <bool doProfile>
+  /// All updates, with the chi2 cuts only if `chi2Cuts`, and the failure
+  /// reported only if `doProfile`.
+  template <bool doProfile, bool chi2Cuts>
   ACTS_FLATTEN bool updateImpl(const detail::GbtsNodeView& nodeView,
-                               const GbtsEdge& edge,
+                               SpacePointIndex newNode, const GbtsBinLink& link,
                                detail::GbtsEdgeState& state,
                                detail::GbtsCutFailure* failure) const;
+
+  /// Node as the Kalman filter reads it, as stored.
+  /// @param nodeView View of the node positions and layers
+  /// @param index The node
+  /// @return The input
+  SpacePointKalmanFilterInput input(const detail::GbtsNodeView& nodeView,
+                                    SpacePointIndex index) const;
+
+  /// Move a strip node to where the path crosses its strips, see
+  /// `Config::calibrateStrips`. A node that cannot be placed stays as stored.
+  /// @param nodeView View of the node positions and layers
+  /// @param index The node
+  /// @param link Field and material between the last node and this one
+  /// @param state State at the last node
+  /// @param measured The node as stored, updated
+  void calibrateStrip(const detail::GbtsNodeView& nodeView,
+                      SpacePointIndex index, const GbtsBinLink& link,
+                      const detail::GbtsEdgeState& state,
+                      SpacePointKalmanFilterInput& measured) const;
 };
 
 }  // namespace Acts::Experimental

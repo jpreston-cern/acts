@@ -647,7 +647,8 @@ GraphBasedTrackSeeder::extractBestPathPerEdgeImpl(
 
     currentHead = head;
 
-    detail::GbtsEdgeState state = filter.initialize(nodeView, headEdge);
+    detail::GbtsEdgeState state =
+        filter.initialize(nodeView, headEdge.n1, headEdge.n2);
     if (!update(headEdge, state)) {
       if constexpr (doProfile) {
         rejectEdge(head, {});
