@@ -27,7 +27,8 @@ The workflow has four stages, each documented below:
 
 1. @ref gbts-nodes — sort the space points into eta/phi-ordered graph nodes.
 2. @ref gbts-graph — create edges between compatible node pairs and link
-   compatible edges to each other.
+   compatible edges to each other. @ref gbts-lrt does the same without assuming
+   the track came from the beamline.
 3. @ref gbts-levels — give every edge a "level", the length of the longest
    chain of linked edges going outwards from it.
 4. @ref gbts-extraction — follow the best fitted path from every edge through a
@@ -330,6 +331,77 @@ the angle. Wide clusters in the pixel endcap are dropped entirely
 > exercised only by experiment-side integrations that supply them through
 > `insert`.
 
+## Large radius tracking {#gbts-lrt}
+
+Everything above assumes the track came from the luminous region. The prompt
+builder reads a curvature off a *pair* of hits as @f$\kappa =
+(\phi_2-\phi_1)/\Delta r@f$, which is only a curvature because the beamline is
+silently used as a third point on the circle, and a @f$z_0@f$ as @f$z_1 -
+r_1\tau@f$, true only for a track leaving the beamline radially. For a track
+from a displaced vertex neither holds at doublet stage.
+
+@ref Acts::Experimental::TripletGbtsGraphBuilder therefore builds the large
+radius graph from *triplets*. A @ref Acts::Experimental::GbtsGridTripletSearch
+runs the grid triplet seeding (the doublet and triplet finders of
+@ref Acts::TripletSeeder, with the strip calibration) on the graph nodes, which
+needs no beamline, and the graph is made of what it finds:
+
+- every distinct pair of nodes in a triplet is an edge, which holds its two
+  nodes and nothing else,
+- every triplet links its outer edge to its inner one, with the triplet's
+  quality as the link's,
+- an edge links to at most `maxInnerNeighbours` inner edges
+  (`kTripletGbtsMaxEdgeNeighbours`, 25), the best quality first.
+
+@snippet{trimleft} include/Acts/Seeding/detail/TripletGbtsGraphTypes.hpp triplet edge
+
+The edges are then ordered so that every edge comes before the edges it links
+to, leaving out those in a closed loop of links.
+@ref Acts::Experimental::TripletGbtsSeedSelector then runs the
+@ref gbts-levels and the @ref gbts-extraction on the triplet graph with its own
+steering, on the same @ref Acts::Experimental::GbtsTrackingFilter. Its
+`TripletGbtsSeedSelector::Config` carries the options it needs: those it shares
+with `GraphBasedTrackSeeder::Config` (`maxChainLength`, `hitShareThreshold`),
+and its own one `minSeedLevel` for the whole graph (2 for three space point
+seeds). The selection of the seed candidates is the
+triplet graph's own: at most a few three space
+point candidates per middle space point, those of the best path score, then a
+clone removal that calls a candidate a clone only against a single better one.
+The layer connection table decides every layer link of the graph, in the grid
+triplet search as in the pixel extension. Its nodes are not the
+@ref Acts::Experimental::GbtsNodeStorage of the prompt graph, whose eta bins,
+phi order and per-node data the triplet graph has no use for, but a
+@ref Acts::Experimental::TripletGbtsNodes: the space points in the order they
+were inserted, with their positions, layers, stereo pairs and variances.
+
+| Option of `TripletGbtsGraphBuilder::Config` | Effect |
+| --- | --- |
+| `maxInnerNeighbours` | cap on the inner edges an edge links to |
+| the `pixel*` options | the extension of the strip edges inwards into the pixel nodes, matched on azimuth, curvature and @f$\tau@f$; the azimuth and @f$\tau@f$ windows have their own values for the barrel edges |
+
+A graph extended into the pixel nodes holds chains that cross from the strips
+into the pixels. The selector searches it in two directions: each pixel head's
+path inwards first, then the strip space points picked up outwards from its
+outer node with `GbtsTrackingFilter::update` stepping outwards, each strip edge
+reached ending a candidate; chains of strips alone are searched inwards and end
+at their innermost strip edge. A seed's fit is the one at its innermost space
+point: a chain searched inwards has it from its search, while a seed of pixel
+and strip space points, whose search ends at its outermost strip, is refitted
+out-to-in over all its space points for it. These options of
+`TripletGbtsSeedSelector::Config` steer it:
+
+| Option of `TripletGbtsSeedSelector::Config` | Effect |
+| --- | --- |
+| `mixedMinStrips`, `mixedFewPixels` | a path with both pixel and strip space points but fewer than `mixedFewPixels` pixel ones needs at least `mixedMinStrips` strip ones |
+| `recalibrateStrips` | a seed's strip space points are calibrated once more with its fit's direction at each, and the seed refitted with them; the along-strip errors take that direction's uncertainty |
+| `linkGeometry` | step the filter with the field and radiation lengths of the geometry's bin link between each step's two eta bins, as the prompt graph's edges are, instead of `magneticField` and `radLen` for every step |
+
+The filter's own `calibrateStrips` places each strip space point where the
+path's fitted direction crosses its strips, at the path's start and at every
+update, in either direction; a state started with
+`detail::GbtsStripDirections` calibrates the strip nodes it holds with their
+own directions instead.
+
 ## Configuration {#gbts-configuration}
 
 The cuts that build and link the doublets live on
@@ -393,6 +465,12 @@ connections, and space points the node storage rejects, for which
 ## Implementation pointers {#gbts-implementation}
 
 - Seeder and configuration: @ref Acts::Experimental::GraphBasedTrackSeeder.
+- Large radius tracking: @ref Acts::Experimental::TripletGbtsGraphBuilder with
+  its triplet search @ref Acts::Experimental::GbtsGridTripletSearch, its nodes
+  @ref Acts::Experimental::TripletGbtsNodes, and its seed selection
+  @ref Acts::Experimental::TripletGbtsSeedSelector. Its edge and graph,
+  `TripletGbtsEdge` and `TripletGbtsGraph`, live in
+  `Acts/Seeding/detail/TripletGbtsGraphTypes.hpp`.
 - Node storage: @ref Acts::Experimental::GbtsNodeStorage. The graph EDM it
   holds - `GbtsNodeParams`, `GbtsNodeEdgeInfo`, `GbtsEtaBinInfo` -
   is internal and lives in `Acts/Seeding/detail/GbtsGraphTypes.hpp`.

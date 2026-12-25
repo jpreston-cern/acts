@@ -11,6 +11,8 @@
 #include "Acts/Definitions/Algebra.hpp"
 #include "Acts/Definitions/TrackParametrization.hpp"
 
+#include <limits>
+
 namespace Acts::Experimental {
 
 /// Fit of the GBTS tracking filter to a seed, at its innermost space point.
@@ -23,6 +25,12 @@ struct GbtsSeedFit final {
   double cotTheta{0};
   /// Charge over transverse momentum.
   double qOverPt{0};
+  /// Score of the tracking filter along the seed's path; the seed quality is
+  /// minus this over the number of space points.
+  double pathScore{0};
+  /// Quality of the grid triplet a seed of 3 space points was made from (the
+  /// seed filter's weight), NaN for any other seed.
+  double tripletQuality{std::numeric_limits<double>::quiet_NaN()};
 };
 
 /// Free track parameters from the fit of the GBTS tracking filter.
