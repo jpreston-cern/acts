@@ -161,6 +161,14 @@ class TripletSeedFinder {
     /// `sortedByCotTheta` are true. Set to infinity (default) to disable.
     float cotThetaDiffMax = std::numeric_limits<float>::infinity();
 
+    /// Growth of `cotThetaDiffMax` with the square of the bottom doublet's
+    /// cot(theta), as the multiple scattering and the strip resolution widen
+    /// the difference in the forward region. Must stay below
+    /// 1 / (2 max|cot(theta)|): the lower edge of the window then rises with
+    /// cot(theta), which the early exits over the sorted doublets rely on. Zero
+    /// (default) for a constant window.
+    float cotThetaDiffMaxSlope = 0;
+
     /// Maximum allowed chi2 of the three times of the triplet, transported to
     /// the middle space point, with respect to their inverse variance weighted
     /// mean. Only used when `useTime` is enabled.
@@ -265,12 +273,18 @@ class TripletSeedFinder {
   /// @param tripletTopCandidates Cache for triplet top candidates
   /// @param callback Called with each bottom doublet that has triplet top
   ///   candidates
+  /// @param stripCalibration The derived strip calibration details per space
+  ///   point (`DoubletSeedFinder::derivedStripCalibration`), read by the strip
+  ///   triplets instead of deriving them for every doublet; nullptr derives
+  ///   them
   virtual void createTripletTopCandidates(
       const SpacePointContainer& spacePoints, const ConstSpacePointProxy& spM,
       DoubletsForMiddleSp::Range bottomDoublets,
       DoubletsForMiddleSp::Range topDoublets,
       TripletTopCandidates& tripletTopCandidates,
-      const CandidatesCallback& callback) const = 0;
+      const CandidatesCallback& callback,
+      const OuterStripSpacePointCalibrationDetailsDerived* stripCalibration =
+          nullptr) const = 0;
 
   /// Create triplets from the bottom, middle, and top space points.
   ///
@@ -281,12 +295,18 @@ class TripletSeedFinder {
   /// @param tripletTopCandidates Cache for triplet top candidates
   /// @param callback Called with each bottom doublet that has triplet top
   ///   candidates
+  /// @param stripCalibration The derived strip calibration details per space
+  ///   point (`DoubletSeedFinder::derivedStripCalibration`), read by the strip
+  ///   triplets instead of deriving them for every doublet; nullptr derives
+  ///   them
   virtual void createTripletTopCandidates(
       const SpacePointContainer& spacePoints, const ConstSpacePointProxy& spM,
       DoubletsForMiddleSp::Subset2 bottomDoublets,
       DoubletsForMiddleSp::Subset2 topDoublets,
       TripletTopCandidates& tripletTopCandidates,
-      const CandidatesCallback& callback) const = 0;
+      const CandidatesCallback& callback,
+      const OuterStripSpacePointCalibrationDetailsDerived* stripCalibration =
+          nullptr) const = 0;
 };
 
 }  // namespace Acts

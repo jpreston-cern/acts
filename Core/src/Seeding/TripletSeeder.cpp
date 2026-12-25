@@ -32,8 +32,10 @@ void createSeedsFromGroupsImpl(
     const TripletSeedFinder& tripletFinder, const ITripletSeedFilter& filter,
     const SpacePointContainer& spacePoints, const CandidateSps& bottomSps,
     const ConstSpacePointProxy& middleSp, const CandidateSps& topSps,
-    SeedContainer& outputSeeds) {
+    SeedContainer& outputSeeds,
+    const OuterStripSpacePointCalibrationDetailsDerived* stripCalibration) {
   MiddleSpInfo middleSpInfo = DoubletSeedFinder::computeMiddleSpInfo(middleSp);
+  middleSpInfo.stripCalibration = stripCalibration;
 
   // create middle-top doublets
   cache.topDoublets.clear();
@@ -85,11 +87,12 @@ void createSeedsFromGroupsImpl(
     tripletFinder.createTripletTopCandidates(
         spacePoints, middleSp, cache.bottomDoublets.subset(cache.sortedBottoms),
         cache.topDoublets.subset(cache.sortedTops), cache.tripletTopCandidates,
-        filterCallback);
+        filterCallback, stripCalibration);
   } else {
     tripletFinder.createTripletTopCandidates(
         spacePoints, middleSp, cache.bottomDoublets.range(),
-        cache.topDoublets.range(), cache.tripletTopCandidates, filterCallback);
+        cache.topDoublets.range(), cache.tripletTopCandidates, filterCallback,
+        stripCalibration);
   }
 
   filter.filterTripletsMiddleFixed(spacePoints, outputSeeds);
@@ -119,9 +122,10 @@ void TripletSeeder::createSeedsFromGroup(
     SpacePointContainer::ConstSubset bottomSps,
     const ConstSpacePointProxy& middleSp,
     SpacePointContainer::ConstSubset topSps, SeedContainer& outputSeeds) const {
-  createSeedsFromGroupsImpl(*m_logger, cache, bottomFinder, topFinder,
-                            tripletFinder, filter, spacePoints, bottomSps,
-                            middleSp, topSps, outputSeeds);
+  createSeedsFromGroupsImpl(
+      *m_logger, cache, bottomFinder, topFinder, tripletFinder, filter,
+      spacePoints, bottomSps, middleSp, topSps, outputSeeds,
+      DoubletSeedFinder::derivedStripCalibration(spacePoints));
 }
 
 void TripletSeeder::createSeedsFromGroups(
@@ -137,6 +141,9 @@ void TripletSeeder::createSeedsFromGroups(
   const float bottomDeltaRMax = bottomFinder.config().deltaRMax;
   const float topDeltaRMin = topFinder.config().deltaRMin;
   const float topDeltaRMax = topFinder.config().deltaRMax;
+
+  const OuterStripSpacePointCalibrationDetailsDerived* stripCalibration =
+      DoubletSeedFinder::derivedStripCalibration(spacePoints);
 
   // the cursors are ours, so the caller's groups stay untouched and can be
   // handed to another call unchanged
@@ -218,7 +225,7 @@ void TripletSeeder::createSeedsFromGroups(
           spM,
           std::span<const SpacePointContainer::ConstRange>(
               cache.topCandidateSpGroups),
-          outputSeeds);
+          outputSeeds, stripCalibration);
     }
   }
 }
