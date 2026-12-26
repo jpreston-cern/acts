@@ -448,11 +448,33 @@ class PixelExtension {
     const float tauTolerance =
         window.maxDeltaTau + window.maxRelDeltaTau * std::abs(tauEdge);
 
+    // the curvature range with a margin for rounding
+    const float margin =
+        1e-4f * (std::max(std::abs(lo), std::abs(hi)) + curvatureTolerance) +
+        1e-8f;
+    const float curvatureLo = lo - curvatureTolerance - margin;
+    const float curvatureHi = hi + curvatureTolerance + margin;
+    const float edgeLength = std::hypot(outer.x - inner.x, outer.y - inner.y);
+
     m_candidates.clear();
     m_pixels.visitNear(
         a, tauEdge - tauTolerance, tauEdge + tauTolerance, window.phi,
         [&](const std::uint32_t p) {
           const detail::GbtsNodePosition& pixel = m_positions[p];
+          // most nodes fail the curvature match: the same test first without
+          // the square roots and the division, with a margin for rounding
+          const float abX = inner.x - pixel.x;
+          const float abY = inner.y - pixel.y;
+          const float acX = outer.x - pixel.x;
+          const float acY = outer.y - pixel.y;
+          const float twiceCross = 2.f * (abX * acY - abY * acX);
+          const float denominator =
+              edgeLength *
+              std::sqrt((abX * abX + abY * abY) * (acX * acX + acY * acY));
+          if (twiceCross < curvatureLo * denominator ||
+              twiceCross > curvatureHi * denominator) {
+            return;
+          }
           if (inner.r - pixel.r < m_cfg.pixelMinDeltaR ||
               std::abs(tau(pixel, inner) - tauEdge) > tauTolerance) {
             return;
